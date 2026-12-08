@@ -18,6 +18,7 @@ from src.color_hdr.inspector import VideoStreamInfo, inspect_media
 from src.color_hdr.pixel_format import plan_pixel_pipeline
 from src.gpu_analyzer.analyzer import HybridPerceptualAnalyzer
 from src.gpu_analyzer.base import BasePerceptualAnalyzer, FrameAnalysis
+from src.gpu_analyzer.neural_model import DEFAULT_MODEL_CANDIDATES, NeuralPerceptualAnalyzer
 from src.profiles.loader import EncodingProfile, load_profile
 
 from .binary_resolver import resolve_toolchain
@@ -133,6 +134,7 @@ def encode_video(
     device: str = "auto",
     enable_roi: bool = True,
     use_psy_tuning: bool = True,
+    analyzer_mode: str = "auto",
     analyzer: Optional[BasePerceptualAnalyzer] = None,
     bin_dir: Optional[Path] = None,
 ) -> EncodeResult:
@@ -242,10 +244,24 @@ def encode_video(
         frames_analyzed = 0
 
         if enable_roi and capabilities.supports("--roi-map-file"):
-            active_analyzer = analyzer or HybridPerceptualAnalyzer(
-                config=profile.analyzer,
-                device=device,
-            )
+            selected_mode = (analyzer_mode or profile.analyzer.analyzer_mode or "auto").lower()
+            if analyzer is not None:
+                active_analyzer = analyzer
+            elif selected_mode == "neural":
+                active_analyzer = NeuralPerceptualAnalyzer(
+                    config=profile.analyzer,
+                    device=device,
+                )
+            elif selected_mode == "auto" and any(p.is_file() for p in DEFAULT_MODEL_CANDIDATES):
+                active_analyzer = NeuralPerceptualAnalyzer(
+                    config=profile.analyzer,
+                    device=device,
+                )
+            else:
+                active_analyzer = HybridPerceptualAnalyzer(
+                    config=profile.analyzer,
+                    device=device,
+                )
             analyses = _run_perceptual_analysis_pass(
                 ffmpeg_bin=ffmpeg_bin,
                 input_path=in_path,

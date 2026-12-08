@@ -53,6 +53,7 @@ class AnalyzerProfileConfig:
     high_motion_compression: float
     fast_path: bool
     frame_budget_ms: float
+    analyzer_mode: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,7 @@ def _parse_profile_dict(raw: Dict[str, Any]) -> EncodingProfile:
         high_motion_compression=float(ana_raw.get("high_motion_compression", 3.0)),
         fast_path=bool(ana_raw.get("fast_path", False)),
         frame_budget_ms=float(ana_raw.get("frame_budget_ms", 15.0)),
+        analyzer_mode=str(ana_raw.get("analyzer_mode", "auto")),
     )
 
     return EncodingProfile(

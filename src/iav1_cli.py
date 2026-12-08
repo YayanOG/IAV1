@@ -83,6 +83,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         device=args.device,
         enable_roi=not args.no_roi,
         use_psy_tuning=not args.no_psy,
+        analyzer_mode=args.analyzer,
     )
     print(f"IAV1 Encode Complete ({res.mode} | {res.encoder_backend})")
     print("-" * 64)
@@ -192,6 +193,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "cuda", "cpu"],
         default="auto",
         help="Perceptual analyzer compute backend.",
+    )
+    p_enc.add_argument(
+        "--analyzer",
+        choices=["auto", "heuristic", "neural"],
+        default="auto",
+        help="Perceptual analyzer engine (auto uses neural weights in models/ if present).",
     )
     p_enc.add_argument("--no-roi", action="store_true", help="Disable perceptual Delta-QP ROI map.")
     p_enc.add_argument("--no-psy", action="store_true", help="Disable SVT-AV1-PSY tuning parameters.")

@@ -23,6 +23,7 @@ encoder:
   luminance_qp_bias: 0
   aq_mode: 2
 analyzer:
+  analyzer_mode: auto
   block_size: 64
   min_delta_qp: -6
   max_delta_qp: 6

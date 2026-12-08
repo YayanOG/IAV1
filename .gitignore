@@ -21,6 +21,11 @@ tmp/
 benchmark_results/
 synthetic_samples/
 
+# Trained neural model weights (keep models/.gitkeep)
+models/*.pt
+models/*.onnx
+models/*.npz
+
 # Python caches & build artifacts
 __pycache__/
 *.py[cod]
