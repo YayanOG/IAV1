@@ -1,0 +1,184 @@
+"""HDR-aware transfer curves and perceptual luminance normalization.
+
+Supports SDR (BT.709), HDR10 PQ (SMPTE ST 2084), and HLG (ARIB STD-B67)
+on both NumPy arrays (CPU) and PyTorch tensors (CUDA/CPU).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Tuple
+
+import numpy as np
+
+from src.color_hdr.inspector import ColorInfo
+
+# SMPTE ST 2084 (PQ) constants
+PQ_M1: float = 2610.0 / 16384.0
+PQ_M2: float = (2523.0 / 4096.0) * 128.0
+PQ_C1: float = 3424.0 / 4096.0
+PQ_C2: float = (2413.0 / 4096.0) * 32.0
+PQ_C3: float = (2392.0 / 4096.0) * 32.0
+PQ_MAX_NITS: float = 10000.0
+
+# ARIB STD-B67 (HLG) constants
+HLG_A: float = 0.17883277
+HLG_B: float = 1.0 - 4.0 * HLG_A
+HLG_C: float = 0.5 - HLG_A * float(np.log(4.0 * HLG_A))
+
+
+@dataclass(frozen=True)
+class NormalizedLuma:
+    """Normalized perceptual and physical luminance representations of a frame."""
+
+    signal_norm: np.ndarray     # Normalized non-linear code value in [0, 1]
+    perceptual_luma: np.ndarray # Perceptually uniform lightness in [0, 1]
+    nits: np.ndarray            # Estimated physical luminance in cd/m^2 (nits)
+
+
+def normalize_code_values(
+    luma: np.ndarray,
+    bit_depth: int = 10,
+    is_full_range: bool = False,
+) -> np.ndarray:
+    """Convert raw integer or float luma samples to normalized ``[0.0, 1.0]`` signal."""
+    arr = np.asarray(luma, dtype=np.float32)
+    if np.issubdtype(np.asarray(luma).dtype, np.floating) and float(np.max(arr)) <= 1.05:
+        return np.clip(arr, 0.0, 1.0)
+
+    if bit_depth <= 8:
+        black, white, max_val = 16.0, 235.0, 255.0
+    elif bit_depth == 10:
+        black, white, max_val = 64.0, 940.0, 1023.0
+    elif bit_depth == 12:
+        black, white, max_val = 256.0, 3760.0, 4095.0
+    else:
+        max_val = float((1 << bit_depth) - 1)
+        black, white = 0.0, max_val
+
+    if is_full_range:
+        norm = arr / max_val
+    else:
+        norm = (arr - black) / (white - black)
+    return np.clip(norm, 0.0, 1.0).astype(np.float32)
+
+
+def pq_eotf_to_nits(pq_signal: np.ndarray) -> np.ndarray:
+    """Apply SMPTE ST 2084 EOTF converting PQ code values ``[0, 1]`` to nits ``[0, 10000]``."""
+    e = np.clip(np.asarray(pq_signal, dtype=np.float32), 0.0, 1.0)
+    ep = np.power(e, 1.0 / PQ_M2, dtype=np.float32)
+    num = np.maximum(ep - PQ_C1, 0.0)
+    den = np.maximum(PQ_C2 - PQ_C3 * ep, 1e-7)
+    linear = np.power(num / den, 1.0 / PQ_M1, dtype=np.float32)
+    return np.clip(linear * PQ_MAX_NITS, 0.0, PQ_MAX_NITS).astype(np.float32)
+
+
+def nits_to_pq_oetf(nits: np.ndarray) -> np.ndarray:
+    """Apply inverse SMPTE ST 2084 (OETF) converting nits ``[0, 10000]`` to PQ ``[0, 1]``."""
+    y = np.clip(np.asarray(nits, dtype=np.float32) / PQ_MAX_NITS, 0.0, 1.0)
+    ym1 = np.power(y, PQ_M1, dtype=np.float32)
+    num = PQ_C1 + PQ_C2 * ym1
+    den = 1.0 + PQ_C3 * ym1
+    return np.clip(np.power(num / den, PQ_M2, dtype=np.float32), 0.0, 1.0).astype(np.float32)
+
+
+def hlg_inverse_oetf_to_nits(hlg_signal: np.ndarray, peak_nits: float = 1000.0) -> np.ndarray:
+    """Apply ARIB STD-B67 inverse OETF + nominal display OOTF (gamma=1.2) to nits."""
+    e = np.clip(np.asarray(hlg_signal, dtype=np.float32), 0.0, 1.0)
+    scene_lin = np.where(
+        e <= 0.5,
+        (e * e) / 3.0,
+        (np.exp((e - HLG_C) / HLG_A) + HLG_B) / 12.0,
+    ).astype(np.float32)
+    # Apply BT.2100 nominal system gamma 1.2 for 1000-nit reference display
+    display_lin = np.power(np.clip(scene_lin, 0.0, 1.0), 1.2, dtype=np.float32)
+    return (display_lin * float(peak_nits)).astype(np.float32)
+
+
+def sdr_bt709_to_nits(sdr_signal: np.ndarray, ref_white_nits: float = 100.0) -> np.ndarray:
+    """Apply BT.1886 / BT.709 reference display EOTF (gamma 2.4) to nits."""
+    e = np.clip(np.asarray(sdr_signal, dtype=np.float32), 0.0, 1.0)
+    return (np.power(e, 2.4, dtype=np.float32) * float(ref_white_nits)).astype(np.float32)
+
+
+def normalize_luma_hdr_aware(luma: np.ndarray, color_info: ColorInfo) -> NormalizedLuma:
+    """Normalize a luma frame into HDR-aware perceptual lightness and physical nits.
+
+    - For **PQ (HDR10)**: PQ code values are already designed around the Barten
+      human contrast sensitivity curve, so ``perceptual_luma`` preserves PQ spacing
+      while ``nits`` gives exact physical luminance via ST.2084 EOTF.
+    - For **HLG**: Converts via ARIB STD-B67 inverse OETF + OOTF to nits, then maps
+      into PQ-uniform perceptual space (scaled to 1000-nit display) for uniform
+      shadow and gradient analysis.
+    - For **SDR (BT.709)**: Uses BT.1886 display nits (0–100 nits) and preserves
+      BT.709 gamma-encoded perceptual spacing.
+    """
+    sig = normalize_code_values(
+        luma,
+        bit_depth=color_info.bit_depth,
+        is_full_range=color_info.is_full_range,
+    )
+
+    if color_info.is_pq:
+        nits = pq_eotf_to_nits(sig)
+        # Scale PQ so 1000 nits (~0.7518 PQ) spans high visibility while keeping [0,1]
+        perceptual = sig
+    elif color_info.is_hlg:
+        nits = hlg_inverse_oetf_to_nits(sig, peak_nits=1000.0)
+        # Re-encode to PQ perceptual domain normalized against 1000-nit reference
+        pq_1000 = float(nits_to_pq_oetf(np.array([1000.0], dtype=np.float32))[0])
+        perceptual = np.clip(nits_to_pq_oetf(nits) / max(pq_1000, 1e-6), 0.0, 1.0)
+    else:
+        nits = sdr_bt709_to_nits(sig, ref_white_nits=100.0)
+        perceptual = sig
+
+    return NormalizedLuma(signal_norm=sig, perceptual_luma=perceptual, nits=nits)
+
+
+def normalize_luma_torch(
+    luma_tensor: Any,
+    color_info: ColorInfo,
+) -> Tuple[Any, Any]:
+    """PyTorch (CUDA/CPU) fast HDR-aware normalization returning ``(perceptual, nits)``."""
+    import torch  # type: ignore[import-not-found]
+
+    t = luma_tensor.to(dtype=torch.float32)
+    if t.max().item() > 1.05:
+        if color_info.bit_depth <= 8:
+            black, white, max_val = 16.0, 235.0, 255.0
+        elif color_info.bit_depth == 10:
+            black, white, max_val = 64.0, 940.0, 1023.0
+        elif color_info.bit_depth == 12:
+            black, white, max_val = 256.0, 3760.0, 4095.0
+        else:
+            max_val = float((1 << color_info.bit_depth) - 1)
+            black, white = 0.0, max_val
+        if color_info.is_full_range:
+            sig = torch.clamp(t / max_val, 0.0, 1.0)
+        else:
+            sig = torch.clamp((t - black) / (white - black), 0.0, 1.0)
+    else:
+        sig = torch.clamp(t, 0.0, 1.0)
+
+    if color_info.is_pq:
+        ep = torch.pow(sig, 1.0 / PQ_M2)
+        num = torch.clamp(ep - PQ_C1, min=0.0)
+        den = torch.clamp(PQ_C2 - PQ_C3 * ep, min=1e-7)
+        nits = torch.clamp(torch.pow(num / den, 1.0 / PQ_M1) * PQ_MAX_NITS, 0.0, PQ_MAX_NITS)
+        return sig, nits
+
+    if color_info.is_hlg:
+        scene_lin = torch.where(
+            sig <= 0.5,
+            (sig * sig) / 3.0,
+            (torch.exp((sig - HLG_C) / HLG_A) + HLG_B) / 12.0,
+        )
+        nits = torch.pow(torch.clamp(scene_lin, 0.0, 1.0), 1.2) * 1000.0
+        y = torch.clamp(nits / PQ_MAX_NITS, 0.0, 1.0)
+        ym1 = torch.pow(y, PQ_M1)
+        pq = torch.pow((PQ_C1 + PQ_C2 * ym1) / (1.0 + PQ_C3 * ym1), PQ_M2)
+        perceptual = torch.clamp(pq / 0.751827, 0.0, 1.0)
+        return perceptual, nits
+
+    nits = torch.pow(sig, 2.4) * 100.0
+    return sig, nits

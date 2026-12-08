@@ -1,0 +1,36 @@
+name: live
+description: "Low-latency live streaming profile with zero lookahead, <2ms/frame GPU analysis budget, and stable CBR/VBV."
+encoder:
+  preset: 9
+  crf: null
+  rc_mode: 2                 # 2 = CBR for live streaming stability
+  target_bitrate_kbps: 6000
+  max_bitrate_kbps: 6600
+  undershoot_pct: 15
+  overshoot_pct: 15
+  lookahead: 0
+  keyint: 120
+  enable_qm: 1
+  qm_min: 6
+  qm_max: 15
+  tune: 0                    # Fast VQ for real-time speed
+  psy_rd: 1.0
+  variance_boost_strength: 1
+  variance_boost_curve: 0
+  sharpness: 1
+  tf_strength: 0
+  noise_norm_strength: 1
+  luminance_qp_bias: 0
+  aq_mode: 2
+analyzer:
+  block_size: 64
+  min_delta_qp: -6
+  max_delta_qp: 6
+  dark_shadow_boost: 3.5
+  gradient_protection: 3.0
+  fine_edge_protection: 3.0
+  text_ui_protection: 4.5
+  flat_bg_compression: 3.5
+  high_motion_compression: 4.0
+  fast_path: true
+  frame_budget_ms: 2.0
