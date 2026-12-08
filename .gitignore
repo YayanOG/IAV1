@@ -1,0 +1,39 @@
+# Portable binaries & virtual environments
+bin/
+.venv/
+venv/
+
+# Media & raw video artifacts
+*.y4m
+*.yuv
+*.mkv
+*.mp4
+*.ivf
+*.obu
+*.hevc
+*.h265
+*.rpu
+
+# Samples, temporary files & benchmark outputs
+custom_samples/
+temp/
+tmp/
+benchmark_results/
+synthetic_samples/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

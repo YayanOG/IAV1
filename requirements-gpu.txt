@@ -1,0 +1,4 @@
+# Optional NVIDIA CUDA GPU acceleration for the IAV1 perceptual analyzer.
+# Install with the matching PyTorch CUDA wheel index for your driver, e.g.:
+#   pip install -r requirements-gpu.txt --index-url https://download.pytorch.org/whl/cu124
+torch>=2.3.0
