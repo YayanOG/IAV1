@@ -99,19 +99,80 @@ def measure_ssimulacra2(
     distorted_path: Path,
     reference_path: Path,
     ssimulacra2_bin: Optional[Path],
+    ffmpeg_bin: Optional[Path] = None,
+    max_sample_frames: int = 16,
 ) -> Optional[float]:
-    """Measure SSIMULACRA2 if an external CLI binary is installed in ``bin/`` or ``PATH``."""
+    """Measure SSIMULACRA2 using ``ssimulacra2.exe`` (supports ``another_ssimulacra2_cli`` folders or ``video`` subcommand)."""
     if ssimulacra2_bin is None or not ssimulacra2_bin.is_file():
         return None
-    cmd = [str(ssimulacra2_bin), "video", str(reference_path), str(distorted_path)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
-        if proc.returncode != 0:
+        help_proc = subprocess.run(
+            [str(ssimulacra2_bin), "--help"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+        )
+        help_text = (help_proc.stdout + "\n" + help_proc.stderr).lower()
+
+        if "video" in help_text and "--folders" not in help_text:
+            cmd = [str(ssimulacra2_bin), "video", str(reference_path), str(distorted_path)]
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+            if proc.returncode != 0:
+                return None
+            combined = proc.stdout + "\n" + proc.stderr
+            match = re.search(r"(?:Mean|Average)\s*[:=]\s*([-0-9.]+)", combined, re.IGNORECASE)
+            if match:
+                return round(float(match.group(1)), 4)
             return None
-        combined = proc.stdout + "\n" + proc.stderr
-        match = re.search(r"(?:Mean|Average)\s*[:=]\s*([-0-9.]+)", combined, re.IGNORECASE)
-        if match:
-            return round(float(match.group(1)), 4)
+
+        # Image-folder mode (another_ssimulacra2_cli)
+        if ffmpeg_bin is None or not ffmpeg_bin.is_file():
+            ffmpeg_bin = resolve_executable("ffmpeg", required=False)
+        if ffmpeg_bin is None:
+            return None
+
+        with tempfile.TemporaryDirectory(prefix="iav1_ssim2_") as tmp_str:
+            tmp_dir = Path(tmp_str)
+            ref_dir = tmp_dir / "ref"
+            dist_dir = tmp_dir / "dist"
+            ref_dir.mkdir(parents=True, exist_ok=True)
+            dist_dir.mkdir(parents=True, exist_ok=True)
+
+            # Extract evenly sampled frames as 16-bit/8-bit PNGs (aligned timestamps via vsync 0)
+            for media_path, out_dir in ((reference_path, ref_dir), (distorted_path, dist_dir)):
+                ext_cmd = [
+                    str(ffmpeg_bin),
+                    "-y",
+                    "-v", "error",
+                    "-i", str(media_path),
+                    "-vf", "fps=2",
+                    "-frames:v", str(max_sample_frames),
+                    str(out_dir / "frame_%04d.png"),
+                ]
+                ext_proc = subprocess.run(ext_cmd, capture_output=True, text=True, timeout=120)
+                if ext_proc.returncode != 0:
+                    return None
+
+            if not any(ref_dir.glob("*.png")) or not any(dist_dir.glob("*.png")):
+                return None
+
+            csv_path = tmp_dir / "ssim2.csv"
+            run_cmd = [
+                str(ssimulacra2_bin),
+                "--folders",
+                str(ref_dir),
+                str(dist_dir),
+                str(csv_path),
+            ]
+            proc = subprocess.run(run_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
+            if proc.returncode != 0:
+                return None
+            combined = proc.stdout + "\n" + proc.stderr
+            match = re.search(r"(?:Mean|Average)\s*[:=]\s*([-0-9.]+)", combined, re.IGNORECASE)
+            if match:
+                return round(float(match.group(1)), 4)
     except Exception:
         return None
     return None
@@ -129,7 +190,7 @@ def evaluate_quality(
 
     psnr_avg, ssim_all = measure_psnr_ssim(distorted_path, reference_path, ffmpeg_bin)
     vmaf_neg = measure_vmaf_neg(distorted_path, reference_path, ffmpeg_bin)
-    ssim2 = measure_ssimulacra2(distorted_path, reference_path, ssim2_bin)
+    ssim2 = measure_ssimulacra2(distorted_path, reference_path, ssim2_bin, ffmpeg_bin=ffmpeg_bin)
 
     notes = ""
     if ssim2 is None and ssim2_bin is None:

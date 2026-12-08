@@ -269,6 +269,18 @@ def collect_executables(
             for dll in file_path.parent.glob("*.dll"):
                 shutil.copy2(dll, bin_dir / dll.name)
 
+    # Fallback: if a single-executable spec (e.g. another_ssimulacra2_cli) wasn't
+    # matched by exact name or rename_map, pick the extracted .exe recursively.
+    if not installed and len(spec.expected_exes) == 1:
+        exe_candidates = [p for p in all_files if p.suffix.lower() == ".exe"]
+        if exe_candidates:
+            chosen = exe_candidates[0]
+            dest = bin_dir / spec.expected_exes[0]
+            shutil.copy2(chosen, dest)
+            installed.append(dest)
+            for dll in chosen.parent.glob("*.dll"):
+                shutil.copy2(dll, bin_dir / dll.name)
+
     return installed
 
 
