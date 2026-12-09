@@ -17,14 +17,17 @@ venv/
 # Samples, temporary files & benchmark outputs
 custom_samples/
 temp/
+temp/STOP_TRAINING
+temp/patch_cache/
 tmp/
 benchmark_results/
 synthetic_samples/
 
-# Trained neural model weights (keep models/.gitkeep)
+# Trained neural model weights & checkpoints (keep models/.gitkeep)
 models/*.pt
 models/*.onnx
 models/*.npz
+models/checkpoints/
 
 # Python caches & build artifacts
 __pycache__/
