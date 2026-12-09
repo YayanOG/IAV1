@@ -489,6 +489,7 @@ class TrainerStudioApp:
         self.proc = subprocess.Popen(
             cmd,
             cwd=str(PROJECT_ROOT),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
