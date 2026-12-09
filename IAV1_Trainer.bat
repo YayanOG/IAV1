@@ -6,6 +6,11 @@ set "PYTHONW=%~dp0.venv\Scripts\pythonw.exe"
 if not exist "%PYTHONW%" (
     set "PYTHONW=%~dp0.venv\Scripts\python.exe"
 )
+if not exist "%PYTHONW%" (
+    echo [ERROR] No se encontro el entorno virtual .venv en "%~dp0.venv".
+    pause
+    exit /b 1
+)
 
-start "" "%PYTHONW%" "%~dp0scripts\trainer_gui.py" %*
+start "IAV1 Trainer Studio" /D "%~dp0" "%PYTHONW%" "%~dp0scripts\trainer_gui.py" %*
 endlocal

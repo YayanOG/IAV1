@@ -21,7 +21,9 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
+import traceback
 from pathlib import Path
 from tkinter import messagebox, ttk
 from typing import Dict, List, Optional, Sequence
@@ -39,6 +41,7 @@ from src.dataset.patch_cache import (
 TRAIN_SCRIPT_PATH = PROJECT_ROOT / "scripts" / "train_perceptual_net.py"
 DEFAULT_STOP_FILE = PROJECT_ROOT / "temp" / "STOP_TRAINING"
 DEFAULT_CHECKPOINT_PATH = PROJECT_ROOT / "models" / "checkpoints" / "last_checkpoint.pt"
+DEFAULT_ERROR_LOG = PROJECT_ROOT / "temp" / "trainer_gui_error.log"
 
 STATE_READY = "PAUSADO / LISTO"
 STATE_CACHE = "CONSTRUYENDO CACHÉ"
@@ -587,6 +590,56 @@ class TrainerStudioApp:
             self.root.destroy()
 
 
+def _bring_window_to_front(root: tk.Tk) -> None:
+    """Force the Tkinter window visible and to the foreground on Windows."""
+    root.update_idletasks()
+    root.deiconify()
+    if sys.platform == "win32":
+        try:
+            root.state("normal")
+        except tk.TclError:
+            pass
+    root.lift()
+    try:
+        root.attributes("-topmost", True)
+        root.after(200, lambda: root.attributes("-topmost", False))
+    except tk.TclError:
+        pass
+    try:
+        root.focus_force()
+    except tk.TclError:
+        pass
+
+
+def _report_fatal_error(exc: BaseException) -> None:
+    """Log fatal startup/runtime error to ``temp/trainer_gui_error.log`` and alert user."""
+    tb = traceback.format_exc()
+    try:
+        DEFAULT_ERROR_LOG.parent.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        with DEFAULT_ERROR_LOG.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{stamp}] {type(exc).__name__}: {exc}\n{tb}\n")
+    except Exception:
+        pass
+
+    msg = (
+        f"IAV1 Trainer Studio encontró un error:\n\n{type(exc).__name__}: {exc}\n\n"
+        f"Detalle guardado en:\n{DEFAULT_ERROR_LOG}"
+    )
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(0, msg, "IAV1 Trainer Studio — Error", 0x10)
+            return
+        except Exception:
+            pass
+    try:
+        messagebox.showerror("IAV1 Trainer Studio — Error", msg)
+    except Exception:
+        sys.stderr.write(msg + "\n")
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Launch IAV1 Trainer Studio GUI.")
     parser.add_argument(
@@ -598,11 +651,16 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    args = parse_args(argv)
-    root = tk.Tk()
-    TrainerStudioApp(root, autostart=bool(args.autostart))
-    root.mainloop()
-    return 0
+    try:
+        args = parse_args(argv)
+        root = tk.Tk()
+        TrainerStudioApp(root, autostart=bool(args.autostart))
+        _bring_window_to_front(root)
+        root.mainloop()
+        return 0
+    except Exception as exc:
+        _report_fatal_error(exc)
+        return 1
 
 
 if __name__ == "__main__":
