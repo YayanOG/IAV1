@@ -1,4 +1,4 @@
-"""Tests for IAV1 Trainer Studio (multi-format detection, graceful stop, and GUI)."""
+"""Tests for IAV1 v0.2 Trainer Studio (AV1 Oracle, uint16 memmap, parity, EMA, GUI)."""
 
 from __future__ import annotations
 
@@ -8,15 +8,29 @@ import tkinter as tk
 from pathlib import Path
 from typing import List
 
+import numpy as np
 import pytest
 
 from scripts import ensure_hlg_sample, train_perceptual_net, trainer_gui
 from src.color_hdr.inspector import ColorInfo, HDRFormat
 from src.dataset.auto_dataset import list_custom_samples
 from src.dataset.patch_cache import (
+    ORACLE_MAX_DQP,
+    ORACLE_MIN_DQP,
     SUPPORTED_CUSTOM_EXTENSIONS,
+    build_or_load_fixed_val,
+    build_or_load_train_round,
     classify_color_label,
+    color_info_from_meta,
+    compute_av1_oracle_delta_qp,
+    compute_temporal_split_bounds,
     discover_custom_media,
+    pack_yuv420p10_patch,
+    sample_round_timestamps,
+)
+from src.gpu_analyzer.neural_model import (
+    NeuralPerceptualAnalyzer,
+    build_perceptual_input_channels,
 )
 
 
@@ -27,7 +41,6 @@ def test_detect_mov_y4m_and_all_supported_formats(tmp_path: Path) -> None:
         p.write_bytes(b"stub")
         expected_files.append(p)
 
-    # Non-media and hidden temp files must be ignored
     (tmp_path / "notes.txt").write_text("ignore", encoding="utf-8")
     (tmp_path / ".hidden_part.mkv").write_bytes(b"ignore")
 
@@ -51,6 +64,124 @@ def test_color_label_classification() -> None:
     assert classify_color_label(hlg) == ("HLG", 2)
 
 
+def test_av1_oracle_real_targets_finite_balanced_and_sensitive() -> None:
+    """Verify real SVT-AV1 Oracle produces finite, zero-mean, distortion-sensitive Delta-QP maps."""
+    color = color_info_from_meta(0, is_full_range=False)
+
+    # Patch 0: completely flat uniform grey (AV1 compresses near-losslessly -> positive Delta-QP)
+    y_flat = np.full((256, 256), 500, dtype=np.uint16)
+    u_flat = np.full((128, 128), 512, dtype=np.uint16)
+    v_flat = np.full((128, 128), 512, dtype=np.uint16)
+
+    # Patch 1: fine dark gradient + crisp high-contrast edges (harder for AV1 -> negative Delta-QP)
+    yy, xx = np.mgrid[0:256, 0:256]
+    y_hard = np.clip(80 + (xx // 2), 64, 940).astype(np.uint16)
+    # Add crisp thin anime/text-like strokes
+    y_hard[40:216:12, 32:224] = 880
+    y_hard[32:224, 48:208:16] = 90
+    u_hard = np.clip(420 + (xx[::2, ::2] // 2), 64, 960).astype(np.uint16)
+    v_hard = np.clip(620 - (yy[::2, ::2] // 2), 64, 960).astype(np.uint16)
+
+    y_batch = np.stack([y_flat, y_hard], axis=0)
+    u_batch = np.stack([u_flat, u_hard], axis=0)
+    v_batch = np.stack([v_flat, v_hard], axis=0)
+
+    dqp, used_oracle = compute_av1_oracle_delta_qp(y_batch, u_batch, v_batch, color)
+    assert used_oracle is True
+    assert dqp.shape == (2, 4, 4)
+    assert np.all(np.isfinite(dqp))
+    assert float(dqp.min()) >= ORACLE_MIN_DQP - 1e-4
+    assert float(dqp.max()) <= ORACLE_MAX_DQP + 1e-4
+    assert abs(float(np.mean(dqp))) < 0.35
+    # Hard patch with edges/gradients must receive lower (more negative) Delta-QP than flat patch
+    assert float(np.mean(dqp[1])) < float(np.mean(dqp[0]))
+
+
+def test_temporal_anti_leakage_split_and_uint16_memmap_budget(tmp_path: Path) -> None:
+    """Verify strict 85/15 temporal split, Golden-Ratio rotation, and uint16 memmap disk cap."""
+    train_b, val_b = compute_temporal_split_bounds(1000.0)
+    assert train_b == (0.0, 850.0)
+    assert val_b == (850.0, 1000.0)
+
+    r0 = sample_round_timestamps(train_b[0], train_b[1], n_windows=10, round_idx=0, clip_seed=1234)
+    r1 = sample_round_timestamps(train_b[0], train_b[1], n_windows=10, round_idx=1, clip_seed=1234)
+    assert len(r0) == 10 and len(r1) == 10
+    assert all(0.0 <= t <= 850.0 for t in r0 + r1)
+    assert set(round(t, 3) for t in r0).isdisjoint(set(round(t, 3) for t in r1))
+
+    # Build synthetic-backed val_fixed + train_round on empty custom_dir with tiny GB cap
+    empty_samples = tmp_path / "empty_samples"
+    empty_samples.mkdir()
+    cache_dir = tmp_path / "patch_cache"
+
+    val_split = build_or_load_fixed_val(
+        custom_dir=empty_samples,
+        cache_dir=cache_dir,
+        max_cache_gb=0.25,
+        target_val_patches=12,
+        min_synthetic_per_hdr=4,
+        seed=7,
+    )
+    train_split = build_or_load_train_round(
+        round_idx=0,
+        custom_dir=empty_samples,
+        cache_dir=cache_dir,
+        max_cache_gb=0.25,
+        target_round_patches=12,
+        min_synthetic_per_hdr=4,
+        seed=7,
+    )
+    try:
+        assert len(val_split) == 12
+        assert len(train_split) == 12
+        assert val_split.yuv.dtype == np.uint16
+        assert train_split.yuv.dtype == np.uint16
+        assert isinstance(val_split.yuv, np.memmap)
+        assert isinstance(train_split.yuv, np.memmap)
+        total_bytes = val_split.cache_bytes + train_split.cache_bytes
+        assert total_bytes < int(0.25 * (1024 ** 3))
+    finally:
+        val_split.close()
+        train_split.close()
+
+
+def test_training_inference_input_parity_and_onnx_pipeline(tmp_path: Path) -> None:
+    """Verify 100% parity between training inputs and ONNX inference in NeuralPerceptualAnalyzer."""
+    torch = pytest.importorskip("torch")
+    assert torch is not None
+
+    rng = np.random.default_rng(123)
+    for hdr_kind in (0, 1, 2):
+        for is_full in (False, True):
+            y = rng.integers(64, 940, size=(256, 256), dtype=np.uint16)
+            u = rng.integers(64, 940, size=(128, 128), dtype=np.uint16)
+            v = rng.integers(64, 940, size=(128, 128), dtype=np.uint16)
+            packed = pack_yuv420p10_patch(y, u, v)
+
+            train_in = train_perceptual_net.build_training_input_from_yuv_patch(
+                packed, hdr_kind=hdr_kind, is_full_range=is_full
+            )
+            color = color_info_from_meta(hdr_kind, is_full_range=is_full)
+            infer_in, _, _ = build_perceptual_input_channels(y, color, prev_perceptual=None)
+
+            assert train_in.shape == (4, 256, 256)
+            assert train_in.dtype == np.float32
+            assert np.max(np.abs(train_in - infer_in[0])) == 0.0
+
+    # Also verify exported EMA ONNX model executes cleanly inside NeuralPerceptualAnalyzer
+    onnx_path = tmp_path / "parity_model.onnx"
+    net = train_perceptual_net.IAV1PerceptualNet()
+    train_perceptual_net._export_onnx_atomic(net, onnx_path)
+    analyzer = NeuralPerceptualAnalyzer(device="cpu", model_path=onnx_path)
+    assert analyzer.is_neural_active
+    assert "onnx" in analyzer.backend_name
+
+    y_test = rng.integers(64, 940, size=(256, 256), dtype=np.uint16)
+    res = analyzer.analyze_frame(y_test, color_info_from_meta(1, is_full_range=False))
+    assert res.grid_shape == (4, 4)
+    assert res.delta_qp_map.dtype == np.int8
+
+
 def test_trainer_gui_imports_and_telemetry_parser() -> None:
     ns_default = trainer_gui.parse_args([])
     assert ns_default.autostart is False
@@ -62,31 +193,39 @@ def test_trainer_gui_imports_and_telemetry_parser() -> None:
         python_exe=Path("python.exe"),
         device="cuda",
         epochs=0,
+        epochs_per_round=8,
         batch_size=32,
-        max_cache_gb=6.0,
+        max_cache_gb=4.0,
         resume=True,
         rebuild_cache=True,
         reset=False,
     )
     assert "--device" in cmd and "cuda" in cmd
+    assert "--epochs-per-round" in cmd and "8" in cmd
+    assert "--max-cache-gb" in cmd and "4.00" in cmd
     assert "--resume" in cmd
     assert "--rebuild-cache" in cmd
     assert "--epochs" in cmd and "0" in cmd
     assert "--reset" not in cmd
 
-    line = (
-        "[EPOCH 7] Train: 0.5123 | Val: 0.4401 | Best: 0.4401 | "
-        "Mean dQP: +0.180 | Acc: 84.2% | VRAM: 288 MB"
+    line_v2 = (
+        "[ROUND 2 | PATCHES 4096 | CACHE 1.85 GB] [EPOCH 17] "
+        "Train: 0.4123 | Val(EMA): 0.3801 | Best: 0.3750 | "
+        "Mean dQP: +0.012 | Acc: 86.5% | LR: 8.50e-04 | VRAM: 312 MB"
     )
-    parsed = trainer_gui.parse_telemetry_line(line)
+    parsed = trainer_gui.parse_telemetry_line(line_v2)
     assert parsed is not None
-    assert parsed["epoch"] == "7"
-    assert parsed["train"] == "0.5123"
-    assert parsed["val"] == "0.4401"
-    assert parsed["best"] == "0.4401"
-    assert parsed["dqp"] == "+0.180"
-    assert parsed["acc"] == "84.2"
-    assert parsed["vram"] == "288"
+    assert parsed["round"] == "2"
+    assert parsed["patches"] == "4096"
+    assert parsed["cache_gb"] == "1.85"
+    assert parsed["epoch"] == "17"
+    assert parsed["train"] == "0.4123"
+    assert parsed["val"] == "0.3801"
+    assert parsed["best"] == "0.3750"
+    assert parsed["dqp"] == "+0.012"
+    assert parsed["acc"] == "86.5"
+    assert parsed["lr"] == "8.50e-04"
+    assert parsed["vram"] == "312"
 
 
 def test_trainer_gui_window_instantiation() -> None:
@@ -99,13 +238,15 @@ def test_trainer_gui_window_instantiation() -> None:
     try:
         app = trainer_gui.TrainerStudioApp(root, autostart=False)
         assert app.status_var.get() == trainer_gui.STATE_READY
+        assert app.cache_gb_var.get() == "4.0"
+        assert app.epochs_per_round_var.get() == "8"
         app.request_rescan_cache()
         assert app.rebuild_cache_var.get() is True
     finally:
         root.destroy()
 
 
-def test_graceful_stop_and_resume_pytorch(tmp_path: Path) -> None:
+def test_graceful_stop_ema_checkpoint_and_resume_pytorch(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     assert torch is not None
 
@@ -117,7 +258,6 @@ def test_graceful_stop_and_resume_pytorch(tmp_path: Path) -> None:
     onnx_path = tmp_path / "model.onnx"
     stop_file = tmp_path / "STOP_TRAINING"
 
-    # Trigger graceful stop deterministically once epoch 1 checkpoint is written
     def _trigger_stop() -> None:
         deadline = time.monotonic() + 10.0
         while not ckpt_path.is_file() and time.monotonic() < deadline:
@@ -129,7 +269,7 @@ def test_graceful_stop_and_resume_pytorch(tmp_path: Path) -> None:
 
     losses_1 = train_perceptual_net.train_pytorch(
         samples=samples,
-        epochs=0,  # continuous mode
+        epochs=0,
         batch_size=4,
         device="cpu",
         save_pt=pt_path,
@@ -145,9 +285,12 @@ def test_graceful_stop_and_resume_pytorch(tmp_path: Path) -> None:
     assert ckpt_path.is_file()
     assert pt_path.is_file()
     assert onnx_path.is_file()
-    assert not stop_file.exists()  # stop flag must be cleaned up on graceful exit
+    assert not stop_file.exists()
 
     ckpt_data = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    assert "ema_state_dict" in ckpt_data
+    assert "scheduler_state_dict" in ckpt_data
+    assert "round_idx" in ckpt_data
     saved_epoch = int(ckpt_data["epoch"])
     assert saved_epoch >= 1
 
@@ -167,6 +310,24 @@ def test_graceful_stop_and_resume_pytorch(tmp_path: Path) -> None:
     assert len(losses_2) == 2
     ckpt_after = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     assert int(ckpt_after["epoch"]) == saved_epoch + 2
+
+    # Also verify graceful stop before extraction in streaming mode returns cleanly
+    stop_file.write_text("STOP\n", encoding="utf-8")
+    losses_stopped = train_perceptual_net.train_pytorch(
+        epochs=2,
+        batch_size=4,
+        device="cpu",
+        save_pt=pt_path,
+        export_onnx=onnx_path,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        stop_file=stop_file,
+        custom_dir=tmp_path / "empty_media",
+        cache_dir=tmp_path / "stream_cache",
+        max_cache_gb=0.25,
+    )
+    assert losses_stopped == []
+    assert not stop_file.exists()
 
 
 def test_ensure_hlg_module_imports() -> None:

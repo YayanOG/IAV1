@@ -1,19 +1,27 @@
-"""Smart multi-format 10-bit patch extraction & compact cache for IAV1-PerceptualNet.
+"""Codec-in-the-Loop AV1 Oracle & Streaming 10-bit Memmap Patch Cache for IAV1 v0.2.
 
-Scans ``custom_samples/`` for ``.mkv``, ``.mp4``, ``.mov``, ``.m2ts``, ``.ts``,
-and ``.y4m`` media, inspects colorimetry (SDR BT.709, HDR10 PQ, HLG) via
-``ColorInspector``, samples spaced + scene-change frames via ``bin/ffmpeg.exe``
-in ``yuv420p10le`` over a memory pipe (zero raw video files written to SSD),
-crops 64x64-aligned ``256x256`` patches, and stores compact ``.npz`` shards
-under ``temp/patch_cache/`` bounded by ``--max-cache-gb``.
+Provides:
+- Real AV1 distortion oracle (``bin/ffmpeg.exe -c:v libsvtav1 -preset 9 -crf 38``
+  in ``yuv420p10le`` with ``keyint=1:aq-mode=0``) computing per-64x64 superblock
+  ``Delta-QP`` targets from genuine AV1 shadow banding, edge ringing/sharpness loss,
+  local structural (SSIM) error, and chroma error under SDR BT.709 / HDR10 PQ / HLG.
+- Strict 85% / 15% temporal train/val split per media file (zero data leakage):
+  - ``temp/patch_cache/val_fixed/``: immutable fixed validation set from the last 15%.
+  - ``temp/patch_cache/train_round/``: rotating training round from the first 85%
+    using deterministic Golden-Ratio timestamp rotation.
+- Compact exact 10-bit ``uint16`` YUV420p10le ``.npy`` storage opened via
+  ``np.load(..., mmap_mode='r')`` with strict ``--max-cache-gb`` disk budget guard
+  and graceful ``--stop-file`` checks inside FFmpeg/AV1 extraction loops.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,19 +32,28 @@ import numpy as np
 from src.color_hdr.inspector import ColorInfo, HDRFormat, VideoStreamInfo, inspect_media
 from src.dataset.auto_dataset import DEFAULT_CUSTOM_DIR, _synthesize_torture_frame_10bit
 from src.encoder.binary_resolver import resolve_executable
-from src.gpu_analyzer.analyzer import HybridPerceptualAnalyzer
+from src.gpu_analyzer.analyzer import HybridPerceptualAnalyzer, _gradients_numpy
 from src.gpu_analyzer.base import SceneType
-from src.gpu_analyzer.hdr_norm import nits_to_pq_oetf
+from src.gpu_analyzer.hdr_norm import normalize_luma_hdr_aware
 from src.gpu_analyzer.neural_model import SCENE_LABELS, build_perceptual_input_channels
 from src.profiles.loader import load_profile
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_PATCH_CACHE_DIR = PROJECT_ROOT / "temp" / "patch_cache"
 SUPPORTED_CUSTOM_EXTENSIONS: Tuple[str, ...] = (".mkv", ".mp4", ".mov", ".m2ts", ".ts", ".y4m")
+
 PATCH_SIZE = 256
+CHROMA_SIZE = PATCH_SIZE // 2  # 128
+PACKED_YUV_ROWS = PATCH_SIZE + CHROMA_SIZE  # 384 (256 Y + 64 U + 64 V rows of width 256)
 BLOCK_SIZE = 64
 PATCH_BLOCKS = PATCH_SIZE // BLOCK_SIZE  # 4x4 superblocks per 256x256 patch
 SCENE_TO_IDX: Dict[SceneType, int] = {sc: idx for idx, sc in enumerate(SCENE_LABELS)}
+
+# Exact disk footprint per uint16 YUV420p10le patch + metadata (~192.1 KiB)
+BYTES_PER_PATCH_EST: int = (PACKED_YUV_ROWS * PATCH_SIZE * 2) + (PATCH_BLOCKS * PATCH_BLOCKS * 4) + 16
+GOLDEN_RATIO_CONJ: float = 0.6180339887498949
+ORACLE_MIN_DQP: float = -8.0
+ORACLE_MAX_DQP: float = 6.0
 
 
 @dataclass(frozen=True)
@@ -50,19 +67,78 @@ class CustomMediaSummary:
     height: int
     duration_sec: float
     fps: float
+    is_full_range: bool = False
+
+
+class MemmapPatchSplit:
+    """Memory-mapped view over a compact 10-bit ``uint16`` ``.npy`` patch split."""
+
+    def __init__(
+        self,
+        split_dir: Path,
+        round_idx: int,
+        media_summaries: Tuple[CustomMediaSummary, ...],
+        cache_bytes: int,
+        reused_cache: bool,
+        oracle_patches: int,
+        stopped_early: bool = False,
+    ) -> None:
+        self.split_dir = split_dir
+        self.round_idx = int(round_idx)
+        self.media_summaries = media_summaries
+        self.cache_bytes = int(cache_bytes)
+        self.reused_cache = bool(reused_cache)
+        self.oracle_patches = int(oracle_patches)
+        self.stopped_early = bool(stopped_early)
+
+        self.yuv: np.ndarray = np.load(split_dir / "yuv.npy", mmap_mode="r")
+        self.target_delta_qp: np.ndarray = np.load(split_dir / "target_qp.npy", mmap_mode="r")
+        self.scene_indices: np.ndarray = np.load(split_dir / "scene_idx.npy", mmap_mode="r")
+        self.hdr_kinds: np.ndarray = np.load(split_dir / "hdr_kind.npy", mmap_mode="r")
+        self.is_full_range: np.ndarray = np.load(split_dir / "is_full_range.npy", mmap_mode="r")
+        oracle_mask_path = split_dir / "oracle_mask.npy"
+        self.oracle_mask: Optional[np.ndarray] = (
+            np.load(oracle_mask_path, mmap_mode="r") if oracle_mask_path.is_file() else None
+        )
+
+    def __len__(self) -> int:
+        return int(self.yuv.shape[0])
+
+    def close(self) -> None:
+        """Close underlying mmap file descriptors (required on Windows before overwriting)."""
+        for arr in (
+            self.yuv,
+            self.target_delta_qp,
+            self.scene_indices,
+            self.hdr_kinds,
+            self.is_full_range,
+            self.oracle_mask,
+        ):
+            if arr is not None:
+                mm = getattr(arr, "_mmap", None)
+                if mm is not None:
+                    try:
+                        mm.close()
+                    except Exception:
+                        pass
 
 
 @dataclass(frozen=True)
 class PatchCacheDataset:
-    """In-memory / lazily-indexed view of cached 256x256 perceptual patches."""
+    """Backward-compatible wrapper combining ``val_fixed`` and current ``train_round``."""
 
-    channels: np.ndarray       # (N, 4, 256, 256) float16
-    target_delta_qp: np.ndarray  # (N, 4, 4) float32
-    scene_indices: np.ndarray  # (N,) int64
-    hdr_kinds: np.ndarray      # (N,) int8 (0=SDR, 1=HDR10 PQ, 2=HLG)
-    media_summaries: Tuple[CustomMediaSummary, ...]
+    train_split: MemmapPatchSplit
+    val_split: MemmapPatchSplit
     cache_bytes: int
     reused_cache: bool
+
+    @property
+    def media_summaries(self) -> Tuple[CustomMediaSummary, ...]:
+        return self.train_split.media_summaries or self.val_split.media_summaries
+
+    def close(self) -> None:
+        self.train_split.close()
+        self.val_split.close()
 
 
 def discover_custom_media(custom_dir: Path = DEFAULT_CUSTOM_DIR) -> List[Path]:
@@ -85,12 +161,74 @@ def classify_color_label(color: ColorInfo) -> Tuple[str, int]:
     return ("SDR BT.709", 0)
 
 
+def color_info_from_meta(hdr_kind: int, is_full_range: bool = False) -> ColorInfo:
+    """Reconstruct exact 10-bit ``ColorInfo`` from stored ``hdr_kind`` and range flag."""
+    c_range = "pc" if is_full_range else "tv"
+    if int(hdr_kind) == 2:
+        return ColorInfo("bt2020", "arib-std-b67", "bt2020nc", c_range, 10, "yuv420p10le", HDRFormat.HLG)
+    if int(hdr_kind) == 1:
+        return ColorInfo("bt2020", "smpte2084", "bt2020nc", c_range, 10, "yuv420p10le", HDRFormat.HDR10)
+    return ColorInfo("bt709", "bt709", "bt709", c_range, 10, "yuv420p10le", HDRFormat.SDR)
+
+
+def pack_yuv420p10_patch(y: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """Pack ``Y(256,256)``, ``U(128,128)``, ``V(128,128)`` uint16 into ``(384, 256)`` uint16."""
+    packed = np.empty((PACKED_YUV_ROWS, PATCH_SIZE), dtype=np.uint16)
+    packed[:PATCH_SIZE, :] = y
+    packed[PATCH_SIZE : PATCH_SIZE + 64, :] = u.reshape(64, PATCH_SIZE)
+    packed[PATCH_SIZE + 64 :, :] = v.reshape(64, PATCH_SIZE)
+    return packed
+
+
+def unpack_yuv420p10_patch(packed: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unpack ``(384, 256)`` uint16 into ``(Y(256,256), U(128,128), V(128,128))`` views."""
+    y = packed[:PATCH_SIZE, :]
+    u = packed[PATCH_SIZE : PATCH_SIZE + 64, :].reshape(CHROMA_SIZE, CHROMA_SIZE)
+    v = packed[PATCH_SIZE + 64 :, :].reshape(CHROMA_SIZE, CHROMA_SIZE)
+    return y, u, v
+
+
+def compute_temporal_split_bounds(duration_sec: float) -> Tuple[Tuple[float, float], Tuple[float, float]]:
+    """Return strict non-overlapping ``((train_start, train_end), (val_start, val_end))``.
+
+    First 85% of duration is reserved exclusively for rotating training rounds;
+    last 15% is reserved exclusively for ``val_fixed`` (zero temporal data leakage).
+    """
+    dur = max(0.5, float(duration_sec))
+    split_point = dur * 0.85
+    return (0.0, split_point), (split_point, dur)
+
+
+def sample_round_timestamps(
+    start_sec: float,
+    end_sec: float,
+    n_windows: int,
+    round_idx: int,
+    clip_seed: int,
+    window_sec: float = 1.5,
+) -> List[float]:
+    """Sample deterministic quasi-random (Golden Ratio) timestamps rotating across rounds."""
+    if n_windows <= 0:
+        return []
+    span = max(0.0, float(end_sec) - float(start_sec))
+    usable = max(0.0, span - min(window_sec, span * 0.25))
+    if usable <= 1e-3:
+        return [float(start_sec)]
+
+    base_offset = ((int(clip_seed) & 0xFFFF) / 65536.0)
+    base_idx = int(round_idx) * int(n_windows)
+    ts: List[float] = []
+    for k in range(int(n_windows)):
+        u = (base_offset + (base_idx + k + 1) * GOLDEN_RATIO_CONJ) % 1.0
+        ts.append(float(start_sec) + u * usable)
+    return sorted(ts)
+
+
 def _estimate_y4m_duration(path: Path, info: VideoStreamInfo) -> float:
     if info.duration_sec > 0.0:
         return info.duration_sec
     if info.nb_frames > 0 and info.fps > 0.0:
         return float(info.nb_frames) / float(info.fps)
-    # Fallback estimate from uncompressed file size for Y4M
     try:
         file_size = path.stat().st_size
         cw = (info.width + 1) // 2
@@ -103,27 +241,36 @@ def _estimate_y4m_duration(path: Path, info: VideoStreamInfo) -> float:
         return 10.0
 
 
-def _decode_window_yuv420p10le(
+def _stop_requested(stop_file: Optional[Path]) -> bool:
+    return stop_file is not None and stop_file.exists()
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def _decode_window_yuv420p10le_planes(
     video_path: Path,
     ffmpeg_bin: Path,
     width: int,
     height: int,
     start_sec: float,
-    max_frames: int = 4,
-    window_sec: float = 2.5,
-) -> List[np.ndarray]:
-    """Decode a tiny burst of 10-bit luma planes via FFmpeg pipe without disk writes."""
+    max_frames: int = 3,
+    window_sec: float = 1.5,
+) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Decode a tiny burst of 10-bit ``(Y, U, V)`` planes via FFmpeg pipe without disk writes."""
     if width < PATCH_SIZE or height < PATCH_SIZE:
         return []
 
     cw = (width + 1) // 2
     ch = (height + 1) // 2
     y_elems = width * height
-    uv_elems = 2 * cw * ch
-    frame_bytes = (y_elems + uv_elems) * 2
+    uv_elems = cw * ch
+    frame_bytes = (y_elems + 2 * uv_elems) * 2
 
-    # Combine spaced temporal positioning + scene-change/burst selection
-    vf_select = "select='eq(n,0)+eq(n,1)+gt(scene,0.25)+eq(n,18)'"
+    vf_select = "select='eq(n,0)+eq(n,2)+gt(scene,0.22)'"
     cmd = [
         str(ffmpeg_bin),
         "-hide_banner",
@@ -132,7 +279,7 @@ def _decode_window_yuv420p10le(
         "-ss",
         f"{max(0.0, start_sec):.3f}",
         "-t",
-        f"{max(0.5, window_sec):.2f}",
+        f"{max(0.4, window_sec):.2f}",
         "-i",
         str(video_path),
         "-an",
@@ -152,7 +299,6 @@ def _decode_window_yuv420p10le(
     ]
     proc = subprocess.run(cmd, capture_output=True, timeout=90)
     if proc.returncode != 0 or not proc.stdout:
-        # Retry without select filter for short/unusual streams (e.g. single-GOP Y4M)
         cmd_simple = [
             str(ffmpeg_bin),
             "-hide_banner",
@@ -179,12 +325,17 @@ def _decode_window_yuv420p10le(
 
     raw = proc.stdout
     n_decoded = len(raw) // frame_bytes
-    planes: List[np.ndarray] = []
+    planes: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    y_bytes = y_elems * 2
+    uv_bytes = uv_elems * 2
     for idx in range(n_decoded):
         offset = idx * frame_bytes
-        y_buf = raw[offset : offset + y_elems * 2]
-        y_arr = np.frombuffer(y_buf, dtype="<u2").reshape(height, width).copy()
-        planes.append(y_arr)
+        y_arr = np.frombuffer(raw[offset : offset + y_bytes], dtype="<u2").reshape(height, width).copy()
+        u_off = offset + y_bytes
+        u_arr = np.frombuffer(raw[u_off : u_off + uv_bytes], dtype="<u2").reshape(ch, cw).copy()
+        v_off = u_off + uv_bytes
+        v_arr = np.frombuffer(raw[v_off : v_off + uv_bytes], dtype="<u2").reshape(ch, cw).copy()
+        planes.append((y_arr, u_arr, v_arr))
     return planes
 
 
@@ -193,7 +344,7 @@ def _select_diverse_patch_coords(
     max_patches: int,
     rng: np.random.Generator,
 ) -> List[Tuple[int, int]]:
-    """Select 64x64-aligned ``256x256`` crop coordinates covering diverse perceptual regimes."""
+    """Select 4-6 64x64-aligned ``256x256`` crops balancing dark/gradient, edges/text, flat, random."""
     _, _, h, w = channels_4d.shape
     max_row_blk = (h - PATCH_SIZE) // BLOCK_SIZE
     max_col_blk = (w - PATCH_SIZE) // BLOCK_SIZE
@@ -205,8 +356,8 @@ def _select_diverse_patch_coords(
     lap = channels_4d[0, 2]
 
     candidates: List[Tuple[int, int, float, float, float]] = []
-    step_r = max(1, (max_row_blk + 1) // 4)
-    step_c = max(1, (max_col_blk + 1) // 4)
+    step_r = max(1, (max_row_blk + 1) // 6)
+    step_c = max(1, (max_col_blk + 1) // 6)
     for rb in range(0, max_row_blk + 1, step_r):
         for cb in range(0, max_col_blk + 1, step_c):
             y0 = rb * BLOCK_SIZE
@@ -216,7 +367,7 @@ def _select_diverse_patch_coords(
             lp = lap[y0 : y0 + PATCH_SIZE, x0 : x0 + PATCH_SIZE]
             mean_l = float(np.mean(pl))
             std_l = float(np.std(pl))
-            edge_score = float(np.percentile(gr, 95) + np.mean(lp > 0.14))
+            edge_score = float(np.percentile(gr, 95) + 1.5 * np.mean(lp > 0.14))
             dark_grad_score = (1.0 - min(mean_l / 0.35, 1.0)) * min(std_l * 25.0, 1.0)
             flat_score = 1.0 / (1.0 + std_l * 100.0 + float(np.mean(gr)) * 100.0)
             candidates.append((y0, x0, dark_grad_score, edge_score, flat_score))
@@ -225,14 +376,14 @@ def _select_diverse_patch_coords(
         return [(0, 0)]
 
     chosen: List[Tuple[int, int]] = []
-    # Pick top dark-gradient (anti-banding), top edge/text (anti-ringing), top flat (rate-budget)
+    # (a) dark/gradient, (b) fine edges/text, (c) flat/defocused
     for key_idx in (2, 3, 4):
         best = max(candidates, key=lambda c: c[key_idx])
         coord = (best[0], best[1])
         if coord not in chosen:
             chosen.append(coord)
 
-    # Fill remainder with random non-duplicate coordinates
+    # (d) random non-duplicate crops up to max_patches
     perm = rng.permutation(len(candidates))
     for idx in perm:
         if len(chosen) >= max_patches:
@@ -244,15 +395,313 @@ def _select_diverse_patch_coords(
     return chosen[:max_patches]
 
 
-def _synthesize_hlg_luma_10bit(
-    frame_idx: int, width: int, height: int, rng: np.random.Generator
+def _run_av1_roundtrip_10bit(
+    y_batch: np.ndarray,
+    u_batch: np.ndarray,
+    v_batch: np.ndarray,
+    ffmpeg_bin: Path,
+    preset: int = 9,
+    crf: int = 38,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Run real 10-bit SVT-AV1 encode + decode roundtrip on ``(N, 256, 256)`` YUV420p10le patches.
+
+    Uses ``-c:v libsvtav1 -preset 9 -crf 38 -svtav1-params keyint=1:aq-mode=0`` so every
+    patch is independently encoded at flat base QP (revealing true AV1 weaknesses).
+    The single temporary ``.ivf`` file is unconditionally deleted in ``try/finally``.
+    """
+    n = int(y_batch.shape[0])
+    if n == 0:
+        return None
+
+    chunks: List[bytes] = []
+    for i in range(n):
+        chunks.append(np.ascontiguousarray(y_batch[i], dtype="<u2").tobytes())
+        chunks.append(np.ascontiguousarray(u_batch[i], dtype="<u2").tobytes())
+        chunks.append(np.ascontiguousarray(v_batch[i], dtype="<u2").tobytes())
+    raw_in = b"".join(chunks)
+
+    env = os.environ.copy()
+    env["SVT_LOG"] = "0"
+
+    tmp_ivf: Optional[Path] = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix="iav1_oracle_", suffix=".ivf")
+        os.close(fd)
+        tmp_ivf = Path(tmp_name)
+
+        enc_cmd = [
+            str(ffmpeg_bin),
+            "-hide_banner",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-s",
+            f"{PATCH_SIZE}x{PATCH_SIZE}",
+            "-r",
+            "24",
+            "-i",
+            "pipe:0",
+            "-c:v",
+            "libsvtav1",
+            "-preset",
+            str(int(preset)),
+            "-crf",
+            str(int(crf)),
+            "-svtav1-params",
+            "keyint=1:aq-mode=0",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-f",
+            "ivf",
+            str(tmp_ivf),
+        ]
+        p_enc = subprocess.run(enc_cmd, input=raw_in, capture_output=True, timeout=120, env=env)
+        if p_enc.returncode != 0 or not tmp_ivf.is_file() or tmp_ivf.stat().st_size == 0:
+            return None
+
+        dec_cmd = [
+            str(ffmpeg_bin),
+            "-hide_banner",
+            "-v",
+            "error",
+            "-i",
+            str(tmp_ivf),
+            "-pix_fmt",
+            "yuv420p10le",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]
+        p_dec = subprocess.run(dec_cmd, capture_output=True, timeout=120, env=env)
+        if p_dec.returncode != 0 or len(p_dec.stdout) != len(raw_in):
+            return None
+
+        raw_out = p_dec.stdout
+        y_bytes = PATCH_SIZE * PATCH_SIZE * 2
+        uv_bytes = CHROMA_SIZE * CHROMA_SIZE * 2
+        frame_bytes = y_bytes + 2 * uv_bytes
+
+        rec_y = np.empty((n, PATCH_SIZE, PATCH_SIZE), dtype=np.uint16)
+        rec_u = np.empty((n, CHROMA_SIZE, CHROMA_SIZE), dtype=np.uint16)
+        rec_v = np.empty((n, CHROMA_SIZE, CHROMA_SIZE), dtype=np.uint16)
+        for i in range(n):
+            off = i * frame_bytes
+            rec_y[i] = np.frombuffer(raw_out[off : off + y_bytes], dtype="<u2").reshape(PATCH_SIZE, PATCH_SIZE)
+            u_off = off + y_bytes
+            rec_u[i] = np.frombuffer(raw_out[u_off : u_off + uv_bytes], dtype="<u2").reshape(CHROMA_SIZE, CHROMA_SIZE)
+            v_off = u_off + uv_bytes
+            rec_v[i] = np.frombuffer(raw_out[v_off : v_off + uv_bytes], dtype="<u2").reshape(CHROMA_SIZE, CHROMA_SIZE)
+        return rec_y, rec_u, rec_v
+    except Exception:
+        return None
+    finally:
+        if tmp_ivf is not None:
+            try:
+                tmp_ivf.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _compute_local_ssim_error_64x64(orig_p: np.ndarray, rec_p: np.ndarray) -> np.ndarray:
+    """Compute local 8x8-windowed SSIM dissimilarity ``(1 - SSIM)`` averaged per 64x64 superblock."""
+    # Reshape (256, 256) -> (4, 8, 8, 4, 8, 8) -> (4, 4, 64, 64_pixels_per_8x8)
+    o = orig_p.reshape(PATCH_BLOCKS, 8, 8, PATCH_BLOCKS, 8, 8).transpose(0, 3, 1, 4, 2, 5).reshape(PATCH_BLOCKS, PATCH_BLOCKS, 64, 64)
+    r = rec_p.reshape(PATCH_BLOCKS, 8, 8, PATCH_BLOCKS, 8, 8).transpose(0, 3, 1, 4, 2, 5).reshape(PATCH_BLOCKS, PATCH_BLOCKS, 64, 64)
+
+    mu_o = np.mean(o, axis=-1)
+    mu_r = np.mean(r, axis=-1)
+    var_o = np.var(o, axis=-1)
+    var_r = np.var(r, axis=-1)
+    cov = np.mean((o - mu_o[..., None]) * (r - mu_r[..., None]), axis=-1)
+
+    c1 = 0.01 ** 2
+    c2 = 0.03 ** 2
+    ssim_num = (2.0 * mu_o * mu_r + c1) * (2.0 * cov + c2)
+    ssim_den = (mu_o * mu_o + mu_r * mu_r + c1) * (var_o + var_r + c2)
+    ssim = np.clip(ssim_num / np.maximum(ssim_den, 1e-8), -1.0, 1.0)
+    return np.mean(1.0 - ssim, axis=-1).astype(np.float32)
+
+
+def _compute_vulnerability_map_64x64(
+    orig_y: np.ndarray,
+    orig_u: np.ndarray,
+    orig_v: np.ndarray,
+    rec_y: np.ndarray,
+    rec_u: np.ndarray,
+    rec_v: np.ndarray,
+    color_info: ColorInfo,
 ) -> np.ndarray:
-    """Convert synthesized PQ torture luma into approximate 10-bit HLG studio codes."""
-    y_pq, _, _ = _synthesize_torture_frame_10bit(
+    """Compute ``(4, 4)`` superblock perceptual AV1 distortion vulnerability map."""
+    orig_norm = normalize_luma_hdr_aware(orig_y, color_info)
+    rec_norm = normalize_luma_hdr_aware(rec_y, color_info)
+    op = orig_norm.perceptual_luma
+    rp = rec_norm.perceptual_luma
+
+    og, ol = _gradients_numpy(op)
+    rg, rl = _gradients_numpy(rp)
+
+    abs_luma_err = np.abs(op - rp)
+    abs_grad_err = np.abs(og - rg)
+    abs_lap_err = np.abs(ol - rl)
+    ring_overshoot = np.maximum(rl - ol, 0.0)
+    edge_blur = np.maximum(og - rg, 0.0)
+
+    # 1) Shadow Banding Error: smooth dark gradients where AV1 introduces steps/contours
+    w_dark = np.clip((0.38 - op) / 0.38, 0.0, 1.0) * np.clip(1.0 - og / 0.08, 0.0, 1.0)
+    banding_px = w_dark * (1.8 * abs_luma_err + 2.4 * abs_grad_err)
+    banding_blk = banding_px.reshape(PATCH_BLOCKS, BLOCK_SIZE, PATCH_BLOCKS, BLOCK_SIZE).mean(axis=(1, 3))
+
+    # Boost blocks where a subtle original gradient exists (std > 0.002) and dark ratio is significant
+    op_blk = op.reshape(PATCH_BLOCKS, BLOCK_SIZE, PATCH_BLOCKS, BLOCK_SIZE)
+    og_blk = og.reshape(PATCH_BLOCKS, BLOCK_SIZE, PATCH_BLOCKS, BLOCK_SIZE)
+    blk_std = np.std(op_blk, axis=(1, 3))
+    blk_dark = np.mean(op_blk < 0.35, axis=(1, 3))
+    banding_boost = np.where((blk_dark > 0.20) & (blk_std > 0.002), 1.45, 1.0)
+    err_banding = (banding_blk * banding_boost).astype(np.float32)
+
+    # 2) Edge Ringing & Sharpness Loss: fine contours, anime lineart, text/HUD
+    w_edge = np.clip((og + 0.5 * ol) / 0.14, 0.10, 3.0)
+    ring_px = w_edge * (1.2 * edge_blur + 1.5 * ring_overshoot + 0.6 * abs_lap_err)
+    err_ringing = ring_px.reshape(PATCH_BLOCKS, BLOCK_SIZE, PATCH_BLOCKS, BLOCK_SIZE).mean(axis=(1, 3)).astype(np.float32)
+
+    # 3) Local Structural (SSIM) + Chroma Fidelity
+    err_ssim = _compute_local_ssim_error_64x64(op, rp)
+
+    if color_info.is_full_range:
+        ou_n = orig_u.astype(np.float32) / 1023.0
+        ov_n = orig_v.astype(np.float32) / 1023.0
+        ru_n = rec_u.astype(np.float32) / 1023.0
+        rv_n = rec_v.astype(np.float32) / 1023.0
+    else:
+        ou_n = np.clip((orig_u.astype(np.float32) - 64.0) / 896.0, 0.0, 1.0)
+        ov_n = np.clip((orig_v.astype(np.float32) - 64.0) / 896.0, 0.0, 1.0)
+        ru_n = np.clip((rec_u.astype(np.float32) - 64.0) / 896.0, 0.0, 1.0)
+        rv_n = np.clip((rec_v.astype(np.float32) - 64.0) / 896.0, 0.0, 1.0)
+
+    chroma_sat = 1.0 + 1.5 * (np.abs(ou_n - 0.5) + np.abs(ov_n - 0.5))
+    chroma_px = chroma_sat * 0.5 * (np.abs(ou_n - ru_n) + np.abs(ov_n - rv_n))
+    err_chroma = chroma_px.reshape(PATCH_BLOCKS, 32, PATCH_BLOCKS, 32).mean(axis=(1, 3)).astype(np.float32)
+
+    # Psychovisual contrast/texture masking: busy noisy textures mask quantization error more than clean surfaces
+    med_grad = np.median(og_blk, axis=(1, 3))
+    texture_mask = (1.0 / (1.0 + 4.5 * med_grad)).astype(np.float32)
+
+    # Combined perceptual vulnerability score (higher = AV1 degraded this block more)
+    vuln = (
+        18.0 * err_banding
+        + 9.0 * err_ringing
+        + 4.5 * err_ssim
+        + 5.0 * err_chroma
+    ) * texture_mask
+    return vuln.astype(np.float32)
+
+
+def _vulnerability_to_zero_mean_dqp(vuln_batch: np.ndarray) -> np.ndarray:
+    """Convert ``(N, 4, 4)`` vulnerability scores into budget-neutral ``[-8.0, +6.0]`` Delta-QP."""
+    n = int(vuln_batch.shape[0])
+    if n == 0:
+        return np.empty((0, PATCH_BLOCKS, PATCH_BLOCKS), dtype=np.float32)
+
+    # Log-compress heavy tails so one extreme outlier does not flatten the rest of the scene
+    v_log = np.log1p(np.maximum(vuln_batch, 0.0) * 12.0)
+
+    scene_mean = float(np.mean(v_log))
+    scene_std = float(np.std(v_log))
+    z_scene = (v_log - scene_mean) / max(scene_std, 1e-5)
+
+    patch_mean = np.mean(v_log, axis=(1, 2), keepdims=True)
+    patch_std = np.std(v_log, axis=(1, 2), keepdims=True)
+    z_patch = (v_log - patch_mean) / np.maximum(patch_std, 1e-5)
+
+    # Blend scene-level difficulty (65%) with local intra-patch contrast (35%)
+    z = 0.65 * z_scene + 0.35 * z_patch
+
+    # High vulnerability (z > 0) -> negative Delta-QP (more bits); low vulnerability -> positive Delta-QP
+    dqp = -2.4 * z
+    dqp = dqp - float(np.mean(dqp))
+    dqp = np.clip(dqp, ORACLE_MIN_DQP, ORACLE_MAX_DQP)
+
+    # Gentle re-centering if asymmetric clipping shifted global mean
+    drift = float(np.mean(dqp))
+    if abs(drift) > 0.02:
+        dqp = np.clip(dqp - drift, ORACLE_MIN_DQP, ORACLE_MAX_DQP)
+
+    return dqp.astype(np.float32)
+
+
+def _compute_psychovisual_fallback_dqp(
+    y_batch: np.ndarray,
+    color_info: ColorInfo,
+    teacher: HybridPerceptualAnalyzer,
+) -> np.ndarray:
+    """Rigorous psychovisual fallback when AV1 oracle pipe fails on a specific clip/batch."""
+    n = int(y_batch.shape[0])
+    out = np.empty((n, PATCH_BLOCKS, PATCH_BLOCKS), dtype=np.float32)
+    for i in range(n):
+        teacher.reset()
+        t_out = teacher.analyze_frame(y_batch[i], color_info)
+        out[i] = t_out.delta_qp_map[:PATCH_BLOCKS, :PATCH_BLOCKS].astype(np.float32)
+    # Zero-mean center & clip to match Oracle budget-neutral contract
+    out = out - float(np.mean(out))
+    return np.clip(out, ORACLE_MIN_DQP, ORACLE_MAX_DQP).astype(np.float32)
+
+
+def compute_av1_oracle_delta_qp(
+    y_batch: np.ndarray,
+    u_batch: np.ndarray,
+    v_batch: np.ndarray,
+    color_info: ColorInfo,
+    ffmpeg_bin: Optional[Path] = None,
+    preset: int = 9,
+    crf: int = 38,
+    teacher_fallback: Optional[HybridPerceptualAnalyzer] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> Tuple[np.ndarray, bool]:
+    """Compute real AV1 Codec-in-the-Loop ``Delta-QP`` targets ``(N, 4, 4)`` in ``[-8.0, +6.0]``.
+
+    Returns ``(delta_qp_maps, used_real_oracle)``. Falls back gracefully with a warning
+    if the local AV1 encoder fails.
+    """
+    n = int(y_batch.shape[0])
+    if n == 0:
+        return np.empty((0, PATCH_BLOCKS, PATCH_BLOCKS), dtype=np.float32), False
+
+    ff = ffmpeg_bin or resolve_executable("ffmpeg", required=False)
+    rec = _run_av1_roundtrip_10bit(y_batch, u_batch, v_batch, ff, preset=preset, crf=crf) if ff is not None else None
+
+    if rec is not None:
+        rec_y, rec_u, rec_v = rec
+        vuln = np.empty((n, PATCH_BLOCKS, PATCH_BLOCKS), dtype=np.float32)
+        for i in range(n):
+            vuln[i] = _compute_vulnerability_map_64x64(
+                y_batch[i],
+                u_batch[i],
+                v_batch[i],
+                rec_y[i],
+                rec_u[i],
+                rec_v[i],
+                color_info,
+            )
+        return _vulnerability_to_zero_mean_dqp(vuln), True
+
+    if log_fn is not None:
+        log_fn("[ORACLE][WARN] Pipe AV1 falló en este lote; usando respaldo psicovisual riguroso.")
+    fb_teacher = teacher_fallback or HybridPerceptualAnalyzer(config=load_profile("vod").analyzer, device="cpu")
+    return _compute_psychovisual_fallback_dqp(y_batch, color_info, fb_teacher), False
+
+
+def _synthesize_hlg_yuv_10bit(
+    frame_idx: int, width: int, height: int, rng: np.random.Generator
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Synthesize 10-bit HLG studio YUV420p10le planes for synthetic coverage."""
+    y_pq, u_pq, v_pq = _synthesize_torture_frame_10bit(
         frame_idx=frame_idx, width=width, height=height, is_hdr10=True, rng=rng
     )
     sig = np.clip((y_pq.astype(np.float32) - 64.0) / 876.0, 0.0, 1.0)
-    # Approximate HLG encoding curve for synthetic coverage when no real HLG clip exists
     a = 0.17883277
     b = 1.0 - 4.0 * a
     c = 0.5 - a * float(np.log(4.0 * a))
@@ -262,186 +711,144 @@ def _synthesize_hlg_luma_10bit(
         np.sqrt(3.0 * e_lin),
         a * np.log(np.maximum(12.0 * e_lin - b, 1e-6)) + c,
     )
-    return np.clip(np.rint(64.0 + hlg * 876.0), 64, 940).astype(np.uint16)
+    y_hlg = np.clip(np.rint(64.0 + hlg * 876.0), 64, 940).astype(np.uint16)
+    return y_hlg, u_pq.astype(np.uint16), v_pq.astype(np.uint16)
 
 
-def _generate_synthetic_patches(
-    min_per_hdr: int = 16,
-    seed: int = 42,
-    existing_hdr_counts: Optional[Dict[int, int]] = None,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Generate 10-bit synthetic 256x256 patches to balance SDR / HDR10 PQ / HLG."""
-    counts = dict(existing_hdr_counts or {0: 0, 1: 0, 2: 0})
-    rng = np.random.default_rng(seed)
-    cfg = load_profile("vod").analyzer
-    teacher = HybridPerceptualAnalyzer(config=cfg, device="cpu")
+class _MemmapSplitWriter:
+    """Streams patches directly into disk-backed ``.npy`` files with minimal RAM usage."""
 
-    colors = {
-        0: ColorInfo("bt709", "bt709", "bt709", "tv", 10, "yuv420p10le", HDRFormat.SDR),
-        1: ColorInfo("bt2020", "smpte2084", "bt2020nc", "tv", 10, "yuv420p10le", HDRFormat.HDR10),
-        2: ColorInfo("bt2020", "arib-std-b67", "bt2020nc", "tv", 10, "yuv420p10le", HDRFormat.HLG),
-    }
+    def __init__(self, split_dir: Path, max_patches: int) -> None:
+        self.split_dir = split_dir
+        self.max_patches = max(1, int(max_patches))
+        self.count = 0
+        self.oracle_count = 0
+        self._staging = split_dir / "_staging"
+        if self._staging.exists():
+            shutil.rmtree(self._staging, ignore_errors=True)
+        self._staging.mkdir(parents=True, exist_ok=True)
 
-    ch_list: List[np.ndarray] = []
-    qp_list: List[np.ndarray] = []
-    sc_list: List[int] = []
-    hdr_list: List[int] = []
-
-    for hdr_kind, color in colors.items():
-        needed = max(0, min_per_hdr - counts.get(hdr_kind, 0))
-        prev_p: Optional[np.ndarray] = None
-        teacher.reset()
-        for idx in range(needed):
-            if hdr_kind == 2:
-                y_plane = _synthesize_hlg_luma_10bit(idx * 5, 512, 512, rng)
-            else:
-                y_plane, _, _ = _synthesize_torture_frame_10bit(
-                    frame_idx=idx * 5,
-                    width=512,
-                    height=512,
-                    is_hdr10=(hdr_kind == 1),
-                    rng=rng,
-                )
-            t_out = teacher.analyze_frame(y_plane, color)
-            ch_4d, curr_p, _ = build_perceptual_input_channels(
-                y_plane, color, prev_perceptual=prev_p
-            )
-            prev_p = curr_p
-
-            # Pick one of the 4 quadrants (256x256, aligned to 64x64)
-            q = idx % 4
-            y0 = 0 if q < 2 else 256
-            x0 = 0 if (q % 2) == 0 else 256
-            by0 = y0 // BLOCK_SIZE
-            bx0 = x0 // BLOCK_SIZE
-
-            ch_list.append(ch_4d[0, :, y0 : y0 + PATCH_SIZE, x0 : x0 + PATCH_SIZE].astype(np.float16))
-            qp_list.append(
-                t_out.delta_qp_map[by0 : by0 + PATCH_BLOCKS, bx0 : bx0 + PATCH_BLOCKS].astype(np.float32)
-            )
-            # Cycle auxiliary synthetic scene labels across quadrants for balanced training
-            sc_idx = q if q < len(SCENE_LABELS) else SCENE_TO_IDX.get(t_out.scene_type, 0)
-            sc_list.append(sc_idx)
-            hdr_list.append(hdr_kind)
-
-    if not ch_list:
-        return (
-            np.empty((0, 4, PATCH_SIZE, PATCH_SIZE), dtype=np.float16),
-            np.empty((0, PATCH_BLOCKS, PATCH_BLOCKS), dtype=np.float32),
-            np.empty((0,), dtype=np.int64),
-            np.empty((0,), dtype=np.int8),
+        self._yuv = np.lib.format.open_memmap(
+            self._staging / "yuv.npy", mode="w+", dtype=np.uint16, shape=(self.max_patches, PACKED_YUV_ROWS, PATCH_SIZE)
+        )
+        self._qp = np.lib.format.open_memmap(
+            self._staging / "target_qp.npy", mode="w+", dtype=np.float32, shape=(self.max_patches, PATCH_BLOCKS, PATCH_BLOCKS)
+        )
+        self._sc = np.lib.format.open_memmap(
+            self._staging / "scene_idx.npy", mode="w+", dtype=np.int64, shape=(self.max_patches,)
+        )
+        self._hdr = np.lib.format.open_memmap(
+            self._staging / "hdr_kind.npy", mode="w+", dtype=np.int8, shape=(self.max_patches,)
+        )
+        self._rng_flag = np.lib.format.open_memmap(
+            self._staging / "is_full_range.npy", mode="w+", dtype=np.uint8, shape=(self.max_patches,)
+        )
+        self._omask = np.lib.format.open_memmap(
+            self._staging / "oracle_mask.npy", mode="w+", dtype=np.uint8, shape=(self.max_patches,)
         )
 
-    return (
-        np.stack(ch_list, axis=0),
-        np.stack(qp_list, axis=0),
-        np.array(sc_list, dtype=np.int64),
-        np.array(hdr_list, dtype=np.int8),
-    )
+    @property
+    def remaining(self) -> int:
+        return max(0, self.max_patches - self.count)
 
+    def append_batch(
+        self,
+        y_batch: np.ndarray,
+        u_batch: np.ndarray,
+        v_batch: np.ndarray,
+        qp_batch: np.ndarray,
+        sc_batch: Sequence[int],
+        hdr_kind: int,
+        is_full_range: bool,
+        used_oracle: bool,
+    ) -> int:
+        n = min(int(y_batch.shape[0]), self.remaining)
+        if n <= 0:
+            return 0
+        start = self.count
+        for i in range(n):
+            self._yuv[start + i] = pack_yuv420p10_patch(y_batch[i], u_batch[i], v_batch[i])
+        self._qp[start : start + n] = qp_batch[:n]
+        self._sc[start : start + n] = np.asarray(sc_batch[:n], dtype=np.int64)
+        self._hdr[start : start + n] = int(hdr_kind)
+        self._rng_flag[start : start + n] = 1 if is_full_range else 0
+        self._omask[start : start + n] = 1 if used_oracle else 0
+        self.count += n
+        if used_oracle:
+            self.oracle_count += n
+        return n
 
-def _dir_size_bytes(path: Path) -> int:
-    if not path.exists():
-        return 0
-    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+    def _close_staging(self) -> None:
+        for arr in (self._yuv, self._qp, self._sc, self._hdr, self._rng_flag, self._omask):
+            try:
+                arr.flush()
+            except Exception:
+                pass
+            mm = getattr(arr, "_mmap", None)
+            if mm is not None:
+                try:
+                    mm.close()
+                except Exception:
+                    pass
 
-
-def build_or_load_patch_cache(
-    custom_dir: Path = DEFAULT_CUSTOM_DIR,
-    cache_dir: Path = DEFAULT_PATCH_CACHE_DIR,
-    max_cache_gb: float = 6.0,
-    rebuild_cache: bool = False,
-    windows_per_video: int = 8,
-    patches_per_window: int = 4,
-    min_synthetic_per_hdr: int = 24,
-    seed: int = 42,
-    log_fn: Optional[Callable[[str], None]] = None,
-) -> PatchCacheDataset:
-    """Load existing ``temp/patch_cache/`` or extract compact 256x256 10-bit patches."""
-    log = log_fn or (lambda msg: print(msg, flush=True))
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = cache_dir / "manifest.json"
-    max_bytes = max(int(max_cache_gb * (1024 ** 3)), 64 * 1024 * 1024)
-
-    if rebuild_cache and cache_dir.exists():
-        log(f"[CACHE] Rebuilding cache at {cache_dir} ...")
-        for item in cache_dir.iterdir():
-            if item.is_file():
-                item.unlink(missing_ok=True)
-            elif item.is_dir():
-                shutil.rmtree(item, ignore_errors=True)
-
-    # Reuse existing cache when valid and --rebuild-cache is not requested
-    if not rebuild_cache and manifest_path.is_file():
+    def finalize(self) -> int:
+        """Compact staging arrays to exact ``count`` under ``split_dir`` and delete staging."""
+        self._close_staging()
+        n = self.count
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            shard_paths = [cache_dir / name for name in manifest.get("shards", [])]
-            if shard_paths and all(sp.is_file() for sp in shard_paths):
-                ch_parts, qp_parts, sc_parts, hdr_parts = [], [], [], []
-                for sp in shard_paths:
-                    with np.load(sp) as npz:
-                        ch_parts.append(npz["channels"])
-                        qp_parts.append(npz["target_qp"])
-                        sc_parts.append(npz["scene_idx"])
-                        hdr_parts.append(npz["hdr_kind"])
-                summaries = tuple(
-                    CustomMediaSummary(
-                        path=Path(item["path"]),
-                        color_label=item["color_label"],
-                        hdr_format=item["hdr_format"],
-                        width=int(item["width"]),
-                        height=int(item["height"]),
-                        duration_sec=float(item["duration_sec"]),
-                        fps=float(item["fps"]),
-                    )
-                    for item in manifest.get("media", [])
-                )
-                total_bytes = _dir_size_bytes(cache_dir)
-                total_n = sum(c.shape[0] for c in ch_parts)
-                log(
-                    f"[CACHE] Reused existing patch cache: {total_n} patches from "
-                    f"{len(summaries)} custom clips ({total_bytes / (1024 ** 2):.1f} MiB)."
-                )
-                return PatchCacheDataset(
-                    channels=np.concatenate(ch_parts, axis=0),
-                    target_delta_qp=np.concatenate(qp_parts, axis=0),
-                    scene_indices=np.concatenate(sc_parts, axis=0),
-                    hdr_kinds=np.concatenate(hdr_parts, axis=0),
-                    media_summaries=summaries,
-                    cache_bytes=total_bytes,
-                    reused_cache=True,
-                )
-        except Exception as exc:
-            log(f"[CACHE] Existing cache unreadable ({exc}); rebuilding...")
+            if n <= 0:
+                return 0
+            specs = [
+                ("yuv.npy", np.uint16, (n, PACKED_YUV_ROWS, PATCH_SIZE)),
+                ("target_qp.npy", np.float32, (n, PATCH_BLOCKS, PATCH_BLOCKS)),
+                ("scene_idx.npy", np.int64, (n,)),
+                ("hdr_kind.npy", np.int8, (n,)),
+                ("is_full_range.npy", np.uint8, (n,)),
+                ("oracle_mask.npy", np.uint8, (n,)),
+            ]
+            chunk = 512
+            for fname, dtype, shape in specs:
+                src = np.load(self._staging / fname, mmap_mode="r")
+                dst = np.lib.format.open_memmap(self.split_dir / fname, mode="w+", dtype=dtype, shape=shape)
+                try:
+                    for off in range(0, n, chunk):
+                        end = min(n, off + chunk)
+                        dst[off:end] = src[off:end]
+                    dst.flush()
+                finally:
+                    for a in (src, dst):
+                        mm = getattr(a, "_mmap", None)
+                        if mm is not None:
+                            try:
+                                mm.close()
+                            except Exception:
+                                pass
+            return n
+        finally:
+            shutil.rmtree(self._staging, ignore_errors=True)
 
-    ffmpeg_bin = resolve_executable("ffmpeg", required=True)
-    ffprobe_bin = resolve_executable("ffprobe", required=True)
-    assert ffmpeg_bin is not None and ffprobe_bin is not None
+    def abort(self) -> None:
+        self._close_staging()
+        shutil.rmtree(self._staging, ignore_errors=True)
 
+
+def _probe_custom_media(
+    custom_dir: Path,
+    ffprobe_bin: Path,
+    log: Callable[[str], None],
+) -> List[Tuple[CustomMediaSummary, VideoStreamInfo]]:
     videos = discover_custom_media(custom_dir)
-    log(f"[CACHE] Scanning {len(videos)} media files in {custom_dir} ...")
-
-    cfg = load_profile("vod").analyzer
-    teacher = HybridPerceptualAnalyzer(config=cfg, device="auto")
-    rng = np.random.default_rng(seed)
-
-    summaries: List[CustomMediaSummary] = []
-    shard_names: List[str] = []
-    hdr_counts: Dict[int, int] = {0: 0, 1: 0, 2: 0}
-    used_bytes = 0
-
+    results: List[Tuple[CustomMediaSummary, VideoStreamInfo]] = []
     for vid in videos:
         try:
             info = inspect_media(vid, ffprobe_path=ffprobe_bin, probe_first_frame=True)
         except Exception as exc:
-            log(f"[CACHE] Skipping {vid.name} (ffprobe error: {exc})")
+            log(f"[CACHE] Omitiendo {vid.name} (ffprobe error: {exc})")
             continue
-
-        color_label, hdr_kind = classify_color_label(info.color)
+        color_label, _ = classify_color_label(info.color)
         duration = _estimate_y4m_duration(vid, info) if vid.suffix.lower() == ".y4m" else info.duration_sec
         if duration <= 0.0:
             duration = 10.0
-
         summary = CustomMediaSummary(
             path=vid,
             color_label=color_label,
@@ -450,128 +857,316 @@ def build_or_load_patch_cache(
             height=info.height,
             duration_sec=duration,
             fps=info.fps,
+            is_full_range=info.color.is_full_range,
         )
-        summaries.append(summary)
-        log(
-            f"[CACHE] Extracting {vid.name} | {info.width}x{info.height} | "
-            f"{info.color.bit_depth}-bit | {color_label} | {duration:.1f}s"
-        )
+        results.append((summary, info))
+    return results
 
-        # Respect cache limit before decoding more videos
-        if used_bytes >= int(max_bytes * 0.92):
-            log(f"[CACHE] Reached cache budget ({max_cache_gb:.2f} GiB); stopping further extraction.")
-            break
 
-        n_win = max(2, min(windows_per_video, int(max(2.0, duration / 2.0))))
-        if duration <= 4.0:
-            timestamps = [0.0]
-        else:
-            timestamps = list(np.linspace(0.03 * duration, max(0.05 * duration, duration - 2.5), n_win))
-
-        vid_ch: List[np.ndarray] = []
-        vid_qp: List[np.ndarray] = []
-        vid_sc: List[int] = []
-        vid_hdr: List[int] = []
-
-        for ts in timestamps:
-            frames = _decode_window_yuv420p10le(
-                video_path=vid,
-                ffmpeg_bin=ffmpeg_bin,
-                width=info.width,
-                height=info.height,
-                start_sec=float(ts),
-                max_frames=4,
-                window_sec=2.0,
-            )
-            if not frames:
-                continue
-
-            teacher.reset()
-            prev_p: Optional[np.ndarray] = None
-            # Analyze consecutive frames so motion_mad is populated on frame >= 1
-            for f_idx, y_plane in enumerate(frames):
-                t_out = teacher.analyze_frame(y_plane, info.color)
-                ch_4d, curr_p, _ = build_perceptual_input_channels(
-                    y_plane, info.color, prev_perceptual=prev_p
+def _append_synthetic_supplement(
+    writer: _MemmapSplitWriter,
+    hdr_counts: Dict[int, int],
+    min_per_hdr: int,
+    seed: int,
+    ffmpeg_bin: Optional[Path],
+    teacher: HybridPerceptualAnalyzer,
+    stop_file: Optional[Path],
+    log: Callable[[str], None],
+) -> bool:
+    """Add synthetic 10-bit SDR/HDR10/HLG patches processed through the AV1 Oracle if needed."""
+    rng = np.random.default_rng(seed)
+    for hdr_kind in (0, 1, 2):
+        if _stop_requested(stop_file) or writer.remaining <= 0:
+            return _stop_requested(stop_file)
+        needed = min(max(0, min_per_hdr - hdr_counts.get(hdr_kind, 0)), writer.remaining)
+        if needed <= 0:
+            continue
+        color = color_info_from_meta(hdr_kind, is_full_range=False)
+        y_list: List[np.ndarray] = []
+        u_list: List[np.ndarray] = []
+        v_list: List[np.ndarray] = []
+        sc_list: List[int] = []
+        for idx in range(needed):
+            if hdr_kind == 2:
+                yp, up, vp = _synthesize_hlg_yuv_10bit(idx * 7 + seed, 512, 512, rng)
+            else:
+                yp, up, vp = _synthesize_torture_frame_10bit(
+                    frame_idx=idx * 7 + seed,
+                    width=512,
+                    height=512,
+                    is_hdr10=(hdr_kind == 1),
+                    rng=rng,
                 )
-                prev_p = curr_p
+            q = idx % 4
+            y0 = 0 if q < 2 else 256
+            x0 = 0 if (q % 2) == 0 else 256
+            y_list.append(yp[y0 : y0 + PATCH_SIZE, x0 : x0 + PATCH_SIZE].astype(np.uint16))
+            u_list.append(up[y0 // 2 : y0 // 2 + CHROMA_SIZE, x0 // 2 : x0 // 2 + CHROMA_SIZE].astype(np.uint16))
+            v_list.append(vp[y0 // 2 : y0 // 2 + CHROMA_SIZE, x0 // 2 : x0 // 2 + CHROMA_SIZE].astype(np.uint16))
+            sc_list.append(q % len(SCENE_LABELS))
 
-                # Prefer frames after index 0 when multiple exist (includes motion_mad),
-                # or index 0 if only 1 frame decoded.
-                if len(frames) > 1 and f_idx == 0:
-                    continue
+        y_arr = np.stack(y_list, axis=0)
+        u_arr = np.stack(u_list, axis=0)
+        v_arr = np.stack(v_list, axis=0)
+        qp_arr, used_oracle = compute_av1_oracle_delta_qp(
+            y_arr, u_arr, v_arr, color, ffmpeg_bin=ffmpeg_bin, teacher_fallback=teacher, log_fn=log
+        )
+        added = writer.append_batch(y_arr, u_arr, v_arr, qp_arr, sc_list, hdr_kind, False, used_oracle)
+        hdr_counts[hdr_kind] = hdr_counts.get(hdr_kind, 0) + added
+    return False
 
-                coords = _select_diverse_patch_coords(ch_4d, max_patches=patches_per_window, rng=rng)
-                sc_idx = SCENE_TO_IDX.get(t_out.scene_type, 0)
-                for y0, x0 in coords:
-                    by0 = y0 // BLOCK_SIZE
-                    bx0 = x0 // BLOCK_SIZE
-                    patch_ch = ch_4d[0, :, y0 : y0 + PATCH_SIZE, x0 : x0 + PATCH_SIZE].astype(np.float16)
-                    patch_qp = t_out.delta_qp_map[
-                        by0 : by0 + PATCH_BLOCKS, bx0 : bx0 + PATCH_BLOCKS
-                    ].astype(np.float32)
-                    vid_ch.append(patch_ch)
-                    vid_qp.append(patch_qp)
-                    vid_sc.append(sc_idx)
-                    vid_hdr.append(hdr_kind)
-                # Take up to 2 analyzed frames per burst to keep cache fast & diverse
-                if f_idx >= 2:
+
+def _load_existing_split(split_dir: Path) -> Optional[MemmapPatchSplit]:
+    manifest_path = split_dir / "manifest.json"
+    required_files = ("yuv.npy", "target_qp.npy", "scene_idx.npy", "hdr_kind.npy", "is_full_range.npy")
+    if not manifest_path.is_file() or not all((split_dir / f).is_file() for f in required_files):
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if int(manifest.get("num_patches", 0)) <= 0:
+            return None
+        summaries = tuple(
+            CustomMediaSummary(
+                path=Path(item["path"]),
+                color_label=item["color_label"],
+                hdr_format=item["hdr_format"],
+                width=int(item["width"]),
+                height=int(item["height"]),
+                duration_sec=float(item["duration_sec"]),
+                fps=float(item["fps"]),
+                is_full_range=bool(item.get("is_full_range", False)),
+            )
+            for item in manifest.get("media", [])
+        )
+        return MemmapPatchSplit(
+            split_dir=split_dir,
+            round_idx=int(manifest.get("round_idx", 0)),
+            media_summaries=summaries,
+            cache_bytes=_dir_size_bytes(split_dir),
+            reused_cache=True,
+            oracle_patches=int(manifest.get("oracle_patches", 0)),
+        )
+    except Exception:
+        return None
+
+
+def _build_split_cache(
+    split_name: str,
+    split_dir: Path,
+    custom_dir: Path,
+    budget_bytes: int,
+    round_idx: int,
+    target_patches: int,
+    patches_per_frame: int,
+    min_synthetic_per_hdr: int,
+    seed: int,
+    stop_file: Optional[Path],
+    log: Callable[[str], None],
+) -> MemmapPatchSplit:
+    """Build either ``val_fixed`` (last 15% of each clip) or ``train_round`` (first 85%)."""
+    is_val = split_name == "val_fixed"
+    tag = "[VAL_FIXED]" if is_val else f"[ROUND {round_idx}]"
+
+    # Check free disk space with safety margin before writing
+    split_dir.parent.mkdir(parents=True, exist_ok=True)
+    if split_dir.exists():
+        shutil.rmtree(split_dir, ignore_errors=True)
+    split_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        free_bytes = shutil.disk_usage(split_dir).free
+        safe_free = max(64 * 1024 * 1024, free_bytes - int(1.0 * (1024 ** 3)))
+        effective_budget = min(int(budget_bytes), safe_free)
+    except OSError:
+        effective_budget = int(budget_bytes)
+
+    max_patches_by_disk = max(16, int(effective_budget // BYTES_PER_PATCH_EST))
+    max_patches = min(int(target_patches), max_patches_by_disk)
+
+    ffmpeg_bin = resolve_executable("ffmpeg", required=True)
+    ffprobe_bin = resolve_executable("ffprobe", required=True)
+    assert ffmpeg_bin is not None and ffprobe_bin is not None
+
+    probed = _probe_custom_media(custom_dir, ffprobe_bin, log)
+    summaries = [m for m, _ in probed]
+    log(
+        f"{tag} Construyendo caché 10-bit uint16 (Oráculo AV1) | clips={len(probed)} | "
+        f"objetivo={max_patches} parches (tope {effective_budget / (1024 ** 3):.2f} GB)"
+    )
+
+    cfg = load_profile("vod").analyzer
+    teacher = HybridPerceptualAnalyzer(config=cfg, device="cpu")
+    writer = _MemmapSplitWriter(split_dir, max_patches=max_patches)
+    hdr_counts: Dict[int, int] = {0: 0, 1: 0, 2: 0}
+    stopped_early = False
+
+    # Distribute target patches balanced across discovered clips
+    n_clips = max(1, len(probed))
+    per_clip_quota = max(patches_per_frame, max_patches // n_clips)
+
+    try:
+        for clip_idx, (summary, info) in enumerate(probed):
+            if _stop_requested(stop_file):
+                stopped_early = True
+                log(f"{tag} [STOP] Parada segura detectada durante extracción.")
+                break
+            if writer.remaining <= 0:
+                break
+
+            _, hdr_kind = classify_color_label(info.color)
+            train_bounds, val_bounds = compute_temporal_split_bounds(summary.duration_sec)
+            t_start, t_end = val_bounds if is_val else train_bounds
+
+            clip_hash = int(hashlib.sha1(summary.path.name.encode("utf-8")).hexdigest()[:8], 16)
+            clip_rng = np.random.default_rng(seed + round_idx * 997 + clip_hash)
+
+            # Determine number of temporal windows for this clip
+            clip_quota = min(writer.remaining, per_clip_quota if clip_idx < n_clips - 1 else writer.remaining)
+            frames_needed = max(1, (clip_quota + patches_per_frame - 1) // patches_per_frame)
+            # Each window yields ~1-2 usable frames
+            n_windows = max(1, min(frames_needed, 24 if not is_val else 10))
+            timestamps = sample_round_timestamps(
+                start_sec=t_start,
+                end_sec=t_end,
+                n_windows=n_windows,
+                round_idx=0 if is_val else round_idx,
+                clip_seed=clip_hash,
+                window_sec=1.2,
+            )
+
+            log(
+                f"{tag} [ORACLE] {summary.path.name} ({summary.color_label}) | "
+                f"rango=[{t_start:.1f}s..{t_end:.1f}s] | ventanas={len(timestamps)}"
+            )
+
+            buf_y: List[np.ndarray] = []
+            buf_u: List[np.ndarray] = []
+            buf_v: List[np.ndarray] = []
+            buf_sc: List[int] = []
+            clip_collected = 0
+
+            def _flush_oracle_buffer() -> None:
+                nonlocal buf_y, buf_u, buf_v, buf_sc
+                if not buf_y:
+                    return
+                y_arr = np.stack(buf_y, axis=0)
+                u_arr = np.stack(buf_u, axis=0)
+                v_arr = np.stack(buf_v, axis=0)
+                qp_arr, used_oracle = compute_av1_oracle_delta_qp(
+                    y_arr,
+                    u_arr,
+                    v_arr,
+                    info.color,
+                    ffmpeg_bin=ffmpeg_bin,
+                    teacher_fallback=teacher,
+                    log_fn=log,
+                )
+                added = writer.append_batch(
+                    y_arr, u_arr, v_arr, qp_arr, buf_sc, hdr_kind, info.color.is_full_range, used_oracle
+                )
+                hdr_counts[hdr_kind] = hdr_counts.get(hdr_kind, 0) + added
+                buf_y, buf_u, buf_v, buf_sc = [], [], [], []
+
+            for ts in timestamps:
+                if _stop_requested(stop_file):
+                    stopped_early = True
+                    log(f"{tag} [STOP] Parada segura solicitada durante decodificación FFmpeg.")
+                    break
+                if clip_collected >= clip_quota or writer.remaining <= len(buf_y):
                     break
 
-        if vid_ch:
-            digest = hashlib.sha1(vid.name.encode("utf-8")).hexdigest()[:8]
-            shard_name = f"shard_{digest}.npz"
-            shard_path = cache_dir / shard_name
-            arr_ch = np.stack(vid_ch, axis=0)
-            arr_qp = np.stack(vid_qp, axis=0)
-            arr_sc = np.array(vid_sc, dtype=np.int64)
-            arr_hdr = np.array(vid_hdr, dtype=np.int8)
+                frames = _decode_window_yuv420p10le_planes(
+                    video_path=summary.path,
+                    ffmpeg_bin=ffmpeg_bin,
+                    width=summary.width,
+                    height=summary.height,
+                    start_sec=float(ts),
+                    max_frames=3,
+                    window_sec=1.2,
+                )
+                if not frames:
+                    continue
 
-            # Check estimated size against remaining budget
-            est_bytes = arr_ch.nbytes + arr_qp.nbytes + arr_sc.nbytes + arr_hdr.nbytes
-            if used_bytes + est_bytes > max_bytes and len(shard_names) > 0:
-                max_keep = max(4, int((max_bytes - used_bytes) / max(1, est_bytes // len(vid_ch))))
-                arr_ch = arr_ch[:max_keep]
-                arr_qp = arr_qp[:max_keep]
-                arr_sc = arr_sc[:max_keep]
-                arr_hdr = arr_hdr[:max_keep]
+                teacher.reset()
+                prev_p: Optional[np.ndarray] = None
+                for f_idx, (y_plane, u_plane, v_plane) in enumerate(frames):
+                    if _stop_requested(stop_file):
+                        stopped_early = True
+                        break
+                    t_out = teacher.analyze_frame(y_plane, info.color)
+                    ch_4d, curr_p, _ = build_perceptual_input_channels(
+                        y_plane, info.color, prev_perceptual=prev_p
+                    )
+                    prev_p = curr_p
+                    if len(frames) > 1 and f_idx == 0:
+                        continue
 
-            np.savez(
-                shard_path,
-                channels=arr_ch,
-                target_qp=arr_qp,
-                scene_idx=arr_sc,
-                hdr_kind=arr_hdr,
+                    rem_clip = min(clip_quota - clip_collected, writer.remaining - len(buf_y))
+                    if rem_clip <= 0:
+                        break
+                    n_crops = min(patches_per_frame, rem_clip)
+                    coords = _select_diverse_patch_coords(ch_4d, max_patches=n_crops, rng=clip_rng)
+                    sc_idx = SCENE_TO_IDX.get(t_out.scene_type, 0)
+                    for y0, x0 in coords:
+                        buf_y.append(y_plane[y0 : y0 + PATCH_SIZE, x0 : x0 + PATCH_SIZE])
+                        buf_u.append(u_plane[y0 // 2 : y0 // 2 + CHROMA_SIZE, x0 // 2 : x0 // 2 + CHROMA_SIZE])
+                        buf_v.append(v_plane[y0 // 2 : y0 // 2 + CHROMA_SIZE, x0 // 2 : x0 // 2 + CHROMA_SIZE])
+                        buf_sc.append(sc_idx)
+                        clip_collected += 1
+
+                    # Flush AV1 Oracle in chunks of 24-32 patches for responsiveness to stop_file
+                    if len(buf_y) >= 24:
+                        _flush_oracle_buffer()
+                    if f_idx >= 2:
+                        break
+
+            if not stopped_early and buf_y:
+                _flush_oracle_buffer()
+
+        # Supplement missing SDR/HDR10/HLG balance if needed (and not stopped)
+        if not stopped_early and writer.remaining > 0 and min_synthetic_per_hdr > 0:
+            stopped_early = _append_synthetic_supplement(
+                writer=writer,
+                hdr_counts=hdr_counts,
+                min_per_hdr=min_synthetic_per_hdr,
+                seed=seed + round_idx * 131 + (17 if is_val else 0),
+                ffmpeg_bin=ffmpeg_bin,
+                teacher=teacher,
+                stop_file=stop_file,
+                log=log,
             )
-            used_bytes += shard_path.stat().st_size
-            shard_names.append(shard_name)
-            hdr_counts[hdr_kind] = hdr_counts.get(hdr_kind, 0) + int(arr_ch.shape[0])
-            log(f"[CACHE] Saved {arr_ch.shape[0]} patches -> {shard_name} ({used_bytes / (1024 ** 2):.1f} MiB total)")
 
-    # Supplement missing SDR / HDR10 PQ / HLG coverage with lossless 10-bit synthetic patches
-    syn_ch, syn_qp, syn_sc, syn_hdr = _generate_synthetic_patches(
-        min_per_hdr=min_synthetic_per_hdr,
-        seed=seed,
-        existing_hdr_counts=hdr_counts,
-    )
-    if syn_ch.shape[0] > 0:
-        syn_name = "shard_synthetic_supplement.npz"
-        syn_path = cache_dir / syn_name
-        np.savez(
-            syn_path,
-            channels=syn_ch,
-            target_qp=syn_qp,
-            scene_idx=syn_sc,
-            hdr_kind=syn_hdr,
-        )
-        shard_names.append(syn_name)
-        used_bytes += syn_path.stat().st_size
-        log(f"[CACHE] Added {syn_ch.shape[0]} synthetic 10-bit balance patches -> {syn_name}")
+        if writer.count == 0:
+            # Ensure even an empty custom_samples dir produces valid synthetic patches unless stopped
+            if not stopped_early:
+                _append_synthetic_supplement(
+                    writer=writer,
+                    hdr_counts=hdr_counts,
+                    min_per_hdr=max(8, min_synthetic_per_hdr),
+                    seed=seed + round_idx * 131,
+                    ffmpeg_bin=ffmpeg_bin,
+                    teacher=teacher,
+                    stop_file=stop_file,
+                    log=log,
+                )
 
+        n_saved = writer.finalize()
+    except Exception:
+        writer.abort()
+        raise
+
+    if n_saved <= 0:
+        raise RuntimeError(f"{tag} No se extrajeron parches (parada temprana={stopped_early}).")
+
+    cache_bytes = _dir_size_bytes(split_dir)
     manifest_payload = {
+        "split": split_name,
+        "round_idx": int(round_idx),
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "max_cache_gb": max_cache_gb,
-        "shards": shard_names,
+        "num_patches": int(n_saved),
+        "oracle_patches": int(writer.oracle_count),
+        "cache_bytes": int(cache_bytes),
+        "hdr_counts": hdr_counts,
         "media": [
             {
                 "path": str(m.path),
@@ -581,28 +1176,165 @@ def build_or_load_patch_cache(
                 "height": m.height,
                 "duration_sec": m.duration_sec,
                 "fps": m.fps,
+                "is_full_range": m.is_full_range,
             }
             for m in summaries
         ],
     }
-    manifest_path.write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
+    (split_dir / "manifest.json").write_text(json.dumps(manifest_payload, indent=2), encoding="utf-8")
 
-    # Load assembled dataset
-    ch_parts, qp_parts, sc_parts, hdr_parts = [], [], [], []
-    for sp in [cache_dir / s for s in shard_names]:
-        with np.load(sp) as npz:
-            ch_parts.append(npz["channels"])
-            qp_parts.append(npz["target_qp"])
-            sc_parts.append(npz["scene_idx"])
-            hdr_parts.append(npz["hdr_kind"])
+    log(
+        f"{tag} Listo: {n_saved} parches 10-bit uint16 (Oráculo AV1: {writer.oracle_count}/{n_saved}) | "
+        f"{cache_bytes / (1024 ** 2):.1f} MiB | HDR={hdr_counts}"
+    )
 
+    return MemmapPatchSplit(
+        split_dir=split_dir,
+        round_idx=round_idx,
+        media_summaries=tuple(summaries),
+        cache_bytes=cache_bytes,
+        reused_cache=False,
+        oracle_patches=writer.oracle_count,
+        stopped_early=stopped_early,
+    )
+
+
+def build_or_load_fixed_val(
+    custom_dir: Path = DEFAULT_CUSTOM_DIR,
+    cache_dir: Path = DEFAULT_PATCH_CACHE_DIR,
+    max_cache_gb: float = 4.0,
+    rebuild_cache: bool = False,
+    target_val_patches: int = 1200,
+    patches_per_frame: int = 4,
+    min_synthetic_per_hdr: int = 12,
+    seed: int = 42,
+    stop_file: Optional[Path] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> MemmapPatchSplit:
+    """Build once or load immutable ``val_fixed/`` from the last 15% of every clip."""
+    log = log_fn or (lambda msg: print(msg, flush=True))
+    val_dir = cache_dir / "val_fixed"
+    max_bytes = max(int(max_cache_gb * (1024 ** 3)), 64 * 1024 * 1024)
+    val_budget = min(int(max_bytes * 0.28), int(target_val_patches * BYTES_PER_PATCH_EST * 1.15))
+
+    if not rebuild_cache:
+        existing = _load_existing_split(val_dir)
+        if existing is not None and existing.cache_bytes <= int(max_bytes * 0.45):
+            log(
+                f"[VAL_FIXED] Reutilizando validación fija inmutable: {len(existing)} parches "
+                f"({existing.cache_bytes / (1024 ** 2):.1f} MiB)."
+            )
+            return existing
+
+    return _build_split_cache(
+        split_name="val_fixed",
+        split_dir=val_dir,
+        custom_dir=custom_dir,
+        budget_bytes=val_budget,
+        round_idx=0,
+        target_patches=target_val_patches,
+        patches_per_frame=patches_per_frame,
+        min_synthetic_per_hdr=min_synthetic_per_hdr,
+        seed=seed,
+        stop_file=stop_file,
+        log=log,
+    )
+
+
+def build_or_load_train_round(
+    round_idx: int,
+    custom_dir: Path = DEFAULT_CUSTOM_DIR,
+    cache_dir: Path = DEFAULT_PATCH_CACHE_DIR,
+    max_cache_gb: float = 4.0,
+    force_rebuild: bool = False,
+    target_round_patches: int = 6000,
+    patches_per_frame: int = 5,
+    min_synthetic_per_hdr: int = 16,
+    seed: int = 42,
+    stop_file: Optional[Path] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> MemmapPatchSplit:
+    """Build or reuse rotating ``train_round/`` from the first 85% of every clip."""
+    log = log_fn or (lambda msg: print(msg, flush=True))
+    train_dir = cache_dir / "train_round"
+    val_dir = cache_dir / "val_fixed"
+
+    max_bytes = max(int(max_cache_gb * (1024 ** 3)), 64 * 1024 * 1024)
+    val_bytes = _dir_size_bytes(val_dir)
+    train_budget = max(32 * 1024 * 1024, max_bytes - val_bytes - 16 * 1024 * 1024)
+
+    if not force_rebuild:
+        existing = _load_existing_split(train_dir)
+        if (
+            existing is not None
+            and existing.round_idx == int(round_idx)
+            and (val_bytes + existing.cache_bytes) <= max_bytes
+        ):
+            log(
+                f"[ROUND {round_idx}] Reutilizando ronda en caché: {len(existing)} parches "
+                f"({(val_bytes + existing.cache_bytes) / (1024 ** 3):.2f} GB total)."
+            )
+            return existing
+
+    return _build_split_cache(
+        split_name="train_round",
+        split_dir=train_dir,
+        custom_dir=custom_dir,
+        budget_bytes=train_budget,
+        round_idx=int(round_idx),
+        target_patches=target_round_patches,
+        patches_per_frame=patches_per_frame,
+        min_synthetic_per_hdr=min_synthetic_per_hdr,
+        seed=seed,
+        stop_file=stop_file,
+        log=log,
+    )
+
+
+def build_or_load_patch_cache(
+    custom_dir: Path = DEFAULT_CUSTOM_DIR,
+    cache_dir: Path = DEFAULT_PATCH_CACHE_DIR,
+    max_cache_gb: float = 4.0,
+    rebuild_cache: bool = False,
+    round_idx: int = 0,
+    target_val_patches: int = 1200,
+    target_round_patches: int = 6000,
+    patches_per_frame: int = 5,
+    min_synthetic_per_hdr: int = 16,
+    seed: int = 42,
+    stop_file: Optional[Path] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> PatchCacheDataset:
+    """Build or load both ``val_fixed`` and ``train_round`` within ``--max-cache-gb``."""
+    val_split = build_or_load_fixed_val(
+        custom_dir=custom_dir,
+        cache_dir=cache_dir,
+        max_cache_gb=max_cache_gb,
+        rebuild_cache=rebuild_cache,
+        target_val_patches=target_val_patches,
+        patches_per_frame=max(4, patches_per_frame - 1),
+        min_synthetic_per_hdr=min_synthetic_per_hdr,
+        seed=seed,
+        stop_file=stop_file,
+        log_fn=log_fn,
+    )
+    train_split = build_or_load_train_round(
+        round_idx=round_idx,
+        custom_dir=custom_dir,
+        cache_dir=cache_dir,
+        max_cache_gb=max_cache_gb,
+        force_rebuild=rebuild_cache,
+        target_round_patches=target_round_patches,
+        patches_per_frame=patches_per_frame,
+        min_synthetic_per_hdr=min_synthetic_per_hdr,
+        seed=seed,
+        stop_file=stop_file,
+        log_fn=log_fn,
+    )
     total_bytes = _dir_size_bytes(cache_dir)
     return PatchCacheDataset(
-        channels=np.concatenate(ch_parts, axis=0),
-        target_delta_qp=np.concatenate(qp_parts, axis=0),
-        scene_indices=np.concatenate(sc_parts, axis=0),
-        hdr_kinds=np.concatenate(hdr_parts, axis=0),
-        media_summaries=tuple(summaries),
+        train_split=train_split,
+        val_split=val_split,
         cache_bytes=total_bytes,
-        reused_cache=False,
+        reused_cache=(val_split.reused_cache and train_split.reused_cache),
     )

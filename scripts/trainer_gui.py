@@ -3,13 +3,15 @@
 Features:
 - Non-blocking subprocess execution of ``scripts/train_perceptual_net.py``
   with real-time stdout/stderr streaming.
-- Large live state banner (``ENTRENANDO EN GPU``, ``CONSTRUYENDO CACHÉ``,
-  ``PAUSADO / LISTO``, ``DETENIENDO DE FORMA SEGURA...``).
+- Large live state banner (``CONSTRUYENDO VALIDACIÓN FIJA``, ``ORÁCULO AV1 + RONDA N``,
+  ``ENTRENANDO EN GPU``, ``PAUSADO / LISTO``, ``DETENIENDO DE FORMA SEGURA...``).
+- Live telemetry cards for Round, Patches/Cache (GB), Epoch, Train Loss,
+  Val Loss (EMA), Best Val, Mean Delta-QP, and VRAM.
 - Graceful stop via ``temp/STOP_TRAINING`` (Pause & Save Safely, plus safe
   shutdown on window close ``X`` so no orphan GPU process remains).
 - Controls for ``custom_samples/`` rescan (``--rebuild-cache``), cache limit
-  (GB), ``Batch Size``, epochs (``0`` = continuous), and guarded reset.
-- ``--autostart`` flag to begin/resume training immediately upon launch.
+  (default ``4.0`` GB), ``Épocas / Ronda`` (default ``8``), ``Batch Size``,
+  epochs (``0`` = continuous), and guarded reset.
 """
 
 from __future__ import annotations
@@ -44,33 +46,53 @@ DEFAULT_CHECKPOINT_PATH = PROJECT_ROOT / "models" / "checkpoints" / "last_checkp
 DEFAULT_ERROR_LOG = PROJECT_ROOT / "temp" / "trainer_gui_error.log"
 
 STATE_READY = "PAUSADO / LISTO"
-STATE_CACHE = "CONSTRUYENDO CACHÉ"
+STATE_VAL_FIXED = "CONSTRUYENDO VALIDACIÓN FIJA"
+STATE_ORACLE_ROUND_PREFIX = "ORÁCULO AV1 + RONDA"
 STATE_TRAINING = "ENTRENANDO EN GPU"
 STATE_STOPPING = "DETENIENDO DE FORMA SEGURA..."
 
-_EPOCH_RE = re.compile(
+_TELEMETRY_V2_RE = re.compile(
+    r"\[ROUND\s+(?P<round>\d+)\s+\|\s+PATCHES\s+(?P<patches>\d+)\s+\|\s+CACHE\s+(?P<cache_gb>[0-9.]+)\s+GB\]\s+"
     r"\[EPOCH\s+(?P<epoch>\d+)\]\s+"
     r"Train:\s+(?P<train>[0-9.]+)\s+\|\s+"
-    r"Val:\s+(?P<val>[0-9.]+)\s+\|\s+"
+    r"Val\(EMA\):\s+(?P<val>[0-9.]+)\s+\|\s+"
     r"Best:\s+(?P<best>[0-9.inf]+)\s+\|\s+"
     r"Mean dQP:\s+(?P<dqp>[+-]?[0-9.]+)\s+\|\s+"
     r"Acc:\s+(?P<acc>[0-9.]+)%\s+\|\s+"
+    r"LR:\s+(?P<lr>[0-9.eE+-]+)\s+\|\s+"
+    r"VRAM:\s+(?P<vram>[0-9.]+)\s*MB"
+)
+
+_EPOCH_LEGACY_RE = re.compile(
+    r"\[EPOCH\s+(?P<epoch>\d+)\]\s+"
+    r"Train:\s+(?P<train>[0-9.]+)\s+\|\s+"
+    r"Val(?:\(EMA\))?:\s+(?P<val>[0-9.]+)\s+\|\s+"
+    r"Best:\s+(?P<best>[0-9.inf]+)\s+\|\s+"
+    r"Mean dQP:\s+(?P<dqp>[+-]?[0-9.]+)\s+\|\s+"
+    r"Acc:\s+(?P<acc>[0-9.]+)%\s+\|\s+"
+    r"(?:LR:\s+(?P<lr>[0-9.eE+-]+)\s+\|\s+)?"
     r"VRAM:\s+(?P<vram>[0-9.]+)\s*MB"
 )
 
 _RESUME_RE = re.compile(
-    r"\[RESUME\]\s+Loaded checkpoint at epoch\s+(?P<epoch>\d+)\s+\(best val_loss:\s+(?P<best>[0-9.inf]+)\)"
+    r"\[RESUME\]\s+Loaded checkpoint at (?:round\s+(?P<round>\d+),\s+)?epoch\s+(?P<epoch>\d+)\s+"
+    r"\(best val_loss:\s+(?P<best>[0-9.inf]+)\)"
 )
+
+_ROUND_EXTRACT_RE = re.compile(r"\[ROUND\s+(?P<round>\d+)\]")
 
 
 def parse_telemetry_line(line: str) -> Optional[Dict[str, str]]:
     """Parse structured telemetry from a trainer stdout line."""
-    m = _EPOCH_RE.search(line)
-    if m:
-        return m.groupdict()
+    m2 = _TELEMETRY_V2_RE.search(line)
+    if m2:
+        return m2.groupdict()
+    m1 = _EPOCH_LEGACY_RE.search(line)
+    if m1:
+        return {k: v for k, v in m1.groupdict().items() if v is not None}
     r = _RESUME_RE.search(line)
     if r:
-        return {"epoch": r.group("epoch"), "best": r.group("best")}
+        return {k: v for k, v in r.groupdict().items() if v is not None}
     return None
 
 
@@ -78,8 +100,9 @@ def build_trainer_command(
     python_exe: Path | str,
     device: str = "cuda",
     epochs: int = 0,
+    epochs_per_round: int = 8,
     batch_size: int = 32,
-    max_cache_gb: float = 6.0,
+    max_cache_gb: float = 4.0,
     resume: bool = True,
     rebuild_cache: bool = False,
     reset: bool = False,
@@ -96,6 +119,8 @@ def build_trainer_command(
         str(device),
         "--epochs",
         str(int(epochs)),
+        "--epochs-per-round",
+        str(max(1, int(epochs_per_round))),
         "--batch-size",
         str(max(1, int(batch_size))),
         "--max-cache-gb",
@@ -126,7 +151,6 @@ def _resolve_python_executable() -> Path:
 class TrainerStudioApp:
     """Dark-theme Tkinter controller for continuous IAV1-PerceptualNet GPU training."""
 
-    # Palette (clean modern dark studio)
     BG = "#0f141c"
     SURFACE = "#171e29"
     SURFACE_ALT = "#1f2937"
@@ -141,9 +165,9 @@ class TrainerStudioApp:
 
     def __init__(self, root: tk.Tk, autostart: bool = False) -> None:
         self.root = root
-        self.root.title("IAV1 Trainer Studio — v0.2 RTX CUDA")
-        self.root.geometry("920x680")
-        self.root.minsize(780, 580)
+        self.root.title("IAV1 Trainer Studio — v0.2 Oráculo AV1 + RTX CUDA")
+        self.root.geometry("980x740")
+        self.root.minsize(840, 620)
         self.root.configure(bg=self.BG)
 
         self.proc: Optional[subprocess.Popen[str]] = None
@@ -152,15 +176,19 @@ class TrainerStudioApp:
         self.stop_requested = False
         self._close_deadline_ms = 0
 
-        # Variables
+        # Controls
         self.status_var = tk.StringVar(value=STATE_READY)
         self.sample_count_var = tk.StringVar(value="Detectando...")
         self.rebuild_cache_var = tk.BooleanVar(value=False)
         self.reset_ai_var = tk.BooleanVar(value=False)
-        self.cache_gb_var = tk.StringVar(value="6.0")
+        self.cache_gb_var = tk.StringVar(value="4.0")
+        self.epochs_per_round_var = tk.StringVar(value="8")
         self.batch_size_var = tk.StringVar(value="32")
         self.epochs_var = tk.StringVar(value="0")
 
+        # Telemetry cards
+        self.round_var = tk.StringVar(value="0")
+        self.patches_cache_var = tk.StringVar(value="—")
         self.epoch_var = tk.StringVar(value="0")
         self.train_loss_var = tk.StringVar(value="—")
         self.val_loss_var = tk.StringVar(value="—")
@@ -193,14 +221,14 @@ class TrainerStudioApp:
         title_col.pack(side=tk.LEFT, padx=16, pady=12)
         tk.Label(
             title_col,
-            text="IAV1 Trainer Studio",
+            text="IAV1 Trainer Studio v0.2",
             font=("Segoe UI", 16, "bold"),
             fg=self.FG,
             bg=self.SURFACE,
         ).pack(anchor="w")
         tk.Label(
             title_col,
-            text="Entrenamiento Continuo PyTorch CUDA AMP + Auto-Dataset Multi-Formato",
+            text="Oráculo Real AV1 10-bit + Streaming Memmap + PyTorch CUDA AMP & EMA",
             font=("Segoe UI", 9),
             fg=self.MUTED,
             bg=self.SURFACE,
@@ -209,10 +237,10 @@ class TrainerStudioApp:
         self.status_badge = tk.Label(
             header,
             textvariable=self.status_var,
-            font=("Segoe UI", 12, "bold"),
+            font=("Segoe UI", 11, "bold"),
             fg="#ffffff",
             bg=self.SURFACE_ALT,
-            padx=18,
+            padx=16,
             pady=10,
         )
         self.status_badge.pack(side=tk.RIGHT, padx=16, pady=12)
@@ -296,9 +324,10 @@ class TrainerStudioApp:
         row2 = tk.Frame(cfg_frame, bg=self.SURFACE)
         row2.pack(fill=tk.X, padx=14, pady=(0, 10))
 
-        self._add_spin_field(row2, "Límite Caché (GB):", self.cache_gb_var, width=6)
-        self._add_spin_field(row2, "Batch Size:", self.batch_size_var, width=5)
-        self._add_spin_field(row2, "Épocas (0=∞):", self.epochs_var, width=5)
+        self._add_spin_field(row2, "Límite Caché (GB):", self.cache_gb_var, width=5)
+        self._add_spin_field(row2, "Épocas / Ronda:", self.epochs_per_round_var, width=4)
+        self._add_spin_field(row2, "Batch Size:", self.batch_size_var, width=4)
+        self._add_spin_field(row2, "Épocas (0=∞):", self.epochs_var, width=4)
 
         tk.Checkbutton(
             row2,
@@ -312,32 +341,42 @@ class TrainerStudioApp:
             activeforeground="#fca5a5",
         ).pack(side=tk.RIGHT)
 
-        # Live Telemetry Cards
+        # Live Telemetry Cards (2 rows x 4 columns)
         metrics_frame = tk.Frame(self.root, bg=self.BG)
         metrics_frame.pack(fill=tk.X, padx=16, pady=(0, 10))
 
         cards = [
-            ("ÉPOCA ACUMULADA", self.epoch_var),
+            ("RONDA", self.round_var),
+            ("PARCHES / CACHÉ (GB)", self.patches_cache_var),
+            ("ÉPOCA", self.epoch_var),
+            ("VRAM", self.vram_var),
             ("TRAIN LOSS", self.train_loss_var),
-            ("VAL LOSS", self.val_loss_var),
-            ("MEJOR VAL LOSS", self.best_loss_var),
+            ("VAL LOSS (EMA)", self.val_loss_var),
+            ("MEJOR VAL", self.best_loss_var),
             ("MEAN DELTA-QP", self.mean_dqp_var),
-            ("VRAM USADA", self.vram_var),
         ]
         for idx, (label, var) in enumerate(cards):
+            r = idx // 4
+            c = idx % 4
             card = tk.Frame(
                 metrics_frame,
                 bg=self.SURFACE,
                 highlightthickness=1,
                 highlightbackground=self.BORDER,
             )
-            card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 6, 0))
-            metrics_frame.columnconfigure(idx, weight=1)
-            tk.Label(card, text=label, font=("Segoe UI", 8, "bold"), fg=self.MUTED, bg=self.SURFACE).pack(
-                pady=(8, 2)
+            card.grid(
+                row=r,
+                column=c,
+                sticky="nsew",
+                padx=(0 if c == 0 else 6, 0),
+                pady=(0 if r == 0 else 6, 0),
             )
-            tk.Label(card, textvariable=var, font=("Consolas", 13, "bold"), fg=self.FG, bg=self.SURFACE).pack(
-                pady=(0, 8)
+            metrics_frame.columnconfigure(c, weight=1)
+            tk.Label(card, text=label, font=("Segoe UI", 8, "bold"), fg=self.MUTED, bg=self.SURFACE).pack(
+                pady=(7, 2)
+            )
+            tk.Label(card, textvariable=var, font=("Consolas", 12, "bold"), fg=self.FG, bg=self.SURFACE).pack(
+                pady=(0, 7)
             )
 
         # Scrollable Log Console
@@ -370,7 +409,7 @@ class TrainerStudioApp:
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
         self.log_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
 
-    def _add_spin_field(self, parent: tk.Frame, label: str, var: tk.StringVar, width: int = 6) -> None:
+    def _add_spin_field(self, parent: tk.Frame, label: str, var: tk.StringVar, width: int = 5) -> None:
         tk.Label(parent, text=label, font=("Segoe UI", 9), fg=self.MUTED, bg=self.SURFACE).pack(
             side=tk.LEFT, padx=(0, 4)
         )
@@ -385,22 +424,23 @@ class TrainerStudioApp:
             relief=tk.FLAT,
             justify=tk.CENTER,
         )
-        entry.pack(side=tk.LEFT, padx=(0, 14), ipady=3)
+        entry.pack(side=tk.LEFT, padx=(0, 12), ipady=3)
 
     def _set_state(self, state: str) -> None:
         self.status_var.set(state)
-        color_map = {
-            STATE_READY: self.SURFACE_ALT,
-            STATE_CACHE: self.AMBER,
-            STATE_TRAINING: self.GREEN,
-            STATE_STOPPING: self.RED,
-        }
-        self.status_badge.configure(bg=color_map.get(state, self.SURFACE_ALT))
+        if state == STATE_TRAINING:
+            bg = self.GREEN
+        elif state == STATE_STOPPING:
+            bg = self.RED
+        elif state == STATE_VAL_FIXED or state.startswith(STATE_ORACLE_ROUND_PREFIX):
+            bg = self.AMBER
+        else:
+            bg = self.SURFACE_ALT
+        self.status_badge.configure(bg=bg)
 
     def _append_log(self, text: str) -> None:
         self.log_text.configure(state=tk.NORMAL)
         self.log_text.insert(tk.END, text.rstrip("\r\n") + "\n")
-        # Keep log buffer bounded to ~2000 lines for long overnight runs
         lines = int(self.log_text.index("end-1c").split(".")[0])
         if lines > 2000:
             self.log_text.delete("1.0", f"{lines - 1500}.0")
@@ -416,7 +456,7 @@ class TrainerStudioApp:
         if DEFAULT_CHECKPOINT_PATH.is_file():
             self._append_log(f"[INFO] Checkpoint detectado listo para reanudar: {DEFAULT_CHECKPOINT_PATH}")
         else:
-            self._append_log("[INFO] Sin checkpoint previo: se iniciará entrenamiento nuevo.")
+            self._append_log("[INFO] Sin checkpoint previo: se iniciará entrenamiento nuevo (Ronda 0).")
 
     def request_rescan_cache(self) -> None:
         count = self.refresh_custom_samples()
@@ -434,7 +474,7 @@ class TrainerStudioApp:
         if reset_requested:
             confirmed = messagebox.askyesno(
                 "Confirmar reinicio",
-                "¿Seguro que deseas reiniciar la IA desde cero y borrar el progreso guardado en last_checkpoint.pt?",
+                "¿Seguro que deseas reiniciar la IA desde cero y borrar el progreso guardado en last_checkpoint.pt y el estado de rondas?",
             )
             if not confirmed:
                 self.reset_ai_var.set(False)
@@ -443,8 +483,14 @@ class TrainerStudioApp:
         try:
             cache_gb = max(0.25, float(self.cache_gb_var.get()))
         except ValueError:
-            cache_gb = 6.0
-            self.cache_gb_var.set("6.0")
+            cache_gb = 4.0
+            self.cache_gb_var.set("4.0")
+
+        try:
+            epochs_per_round = max(1, int(self.epochs_per_round_var.get()))
+        except ValueError:
+            epochs_per_round = 8
+            self.epochs_per_round_var.set("8")
 
         try:
             batch_size = max(1, int(self.batch_size_var.get()))
@@ -458,7 +504,6 @@ class TrainerStudioApp:
             epochs = 0
             self.epochs_var.set("0")
 
-        # Clean stale stop flag before launching
         DEFAULT_STOP_FILE.unlink(missing_ok=True)
         self.stop_requested = False
 
@@ -467,6 +512,7 @@ class TrainerStudioApp:
             python_exe=_resolve_python_executable(),
             device="cuda",
             epochs=epochs,
+            epochs_per_round=epochs_per_round,
             batch_size=batch_size,
             max_cache_gb=cache_gb,
             resume=not reset_requested,
@@ -475,12 +521,16 @@ class TrainerStudioApp:
             stop_file=DEFAULT_STOP_FILE,
         )
 
-        # Reset one-shot checkboxes
         self.rebuild_cache_var.set(False)
         self.reset_ai_var.set(False)
 
         self.refresh_custom_samples()
-        self._set_state(STATE_CACHE if rebuild_cache or not (DEFAULT_PATCH_CACHE_DIR / "manifest.json").is_file() else STATE_TRAINING)
+        val_manifest = DEFAULT_PATCH_CACHE_DIR / "val_fixed" / "manifest.json"
+        if rebuild_cache or not val_manifest.is_file():
+            self._set_state(STATE_VAL_FIXED)
+        else:
+            self._set_state(f"{STATE_ORACLE_ROUND_PREFIX} {self.round_var.get()}")
+
         self.btn_start.configure(state=tk.DISABLED)
         self.btn_stop.configure(state=tk.NORMAL)
         self._append_log(f"[LAUNCH] {' '.join(cmd)}")
@@ -546,7 +596,6 @@ class TrainerStudioApp:
                     return
 
         if self.is_closing and self.proc is not None:
-            # Safety fallback if process hangs well past graceful deadline
             self._close_deadline_ms += 100
             if self._close_deadline_ms >= 25000:
                 try:
@@ -559,15 +608,27 @@ class TrainerStudioApp:
         self.root.after(100, self._poll_queue_and_process)
 
     def _handle_telemetry_line(self, line: str) -> None:
-        if "[CACHE]" in line and not self.stop_requested:
-            self._set_state(STATE_CACHE)
-        elif ("[TRAIN]" in line or "[RESUME]" in line or "[EPOCH " in line) and not self.stop_requested:
-            self._set_state(STATE_TRAINING)
-        elif "[STOP]" in line:
+        if "[STOP]" in line:
             self._set_state(STATE_STOPPING)
+        elif not self.stop_requested:
+            if "[VAL_FIXED]" in line:
+                self._set_state(STATE_VAL_FIXED)
+            elif "[EPOCH " in line:
+                self._set_state(STATE_TRAINING)
+            elif "[ROUND " in line and ("[ORACLE]" in line or "Construyendo" in line or "Rotando" in line):
+                rm = _ROUND_EXTRACT_RE.search(line)
+                rnum = rm.group("round") if rm else self.round_var.get()
+                self.round_var.set(rnum)
+                self._set_state(f"{STATE_ORACLE_ROUND_PREFIX} {rnum}")
+            elif "[TRAIN]" in line or "[RESUME]" in line:
+                self._set_state(STATE_TRAINING)
 
         parsed = parse_telemetry_line(line)
         if parsed:
+            if "round" in parsed:
+                self.round_var.set(parsed["round"])
+            if "patches" in parsed and "cache_gb" in parsed:
+                self.patches_cache_var.set(f"{parsed['patches']} | {parsed['cache_gb']} GB")
             if "epoch" in parsed:
                 self.epoch_var.set(parsed["epoch"])
             if "train" in parsed:

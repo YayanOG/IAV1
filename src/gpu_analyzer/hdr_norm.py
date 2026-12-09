@@ -25,6 +25,13 @@ PQ_MAX_NITS: float = 10000.0
 HLG_A: float = 0.17883277
 HLG_B: float = 1.0 - 4.0 * HLG_A
 HLG_C: float = 0.5 - HLG_A * float(np.log(4.0 * HLG_A))
+PQ_1000_NITS_REF: float = float(
+    np.power(
+        (PQ_C1 + PQ_C2 * np.power(1000.0 / PQ_MAX_NITS, PQ_M1))
+        / (1.0 + PQ_C3 * np.power(1000.0 / PQ_MAX_NITS, PQ_M1)),
+        PQ_M2,
+    )
+)
 
 
 @dataclass(frozen=True)
@@ -126,8 +133,7 @@ def normalize_luma_hdr_aware(luma: np.ndarray, color_info: ColorInfo) -> Normali
     elif color_info.is_hlg:
         nits = hlg_inverse_oetf_to_nits(sig, peak_nits=1000.0)
         # Re-encode to PQ perceptual domain normalized against 1000-nit reference
-        pq_1000 = float(nits_to_pq_oetf(np.array([1000.0], dtype=np.float32))[0])
-        perceptual = np.clip(nits_to_pq_oetf(nits) / max(pq_1000, 1e-6), 0.0, 1.0)
+        perceptual = np.clip(nits_to_pq_oetf(nits) / max(PQ_1000_NITS_REF, 1e-6), 0.0, 1.0)
     else:
         nits = sdr_bt709_to_nits(sig, ref_white_nits=100.0)
         perceptual = sig
@@ -142,8 +148,9 @@ def normalize_luma_torch(
     """PyTorch (CUDA/CPU) fast HDR-aware normalization returning ``(perceptual, nits)``."""
     import torch  # type: ignore[import-not-found]
 
+    is_float_input = bool(luma_tensor.is_floating_point())
     t = luma_tensor.to(dtype=torch.float32)
-    if t.max().item() > 1.05:
+    if (not is_float_input) or (float(t.max().item()) > 1.05):
         if color_info.bit_depth <= 8:
             black, white, max_val = 16.0, 235.0, 255.0
         elif color_info.bit_depth == 10:
@@ -177,7 +184,7 @@ def normalize_luma_torch(
         y = torch.clamp(nits / PQ_MAX_NITS, 0.0, 1.0)
         ym1 = torch.pow(y, PQ_M1)
         pq = torch.pow((PQ_C1 + PQ_C2 * ym1) / (1.0 + PQ_C3 * ym1), PQ_M2)
-        perceptual = torch.clamp(pq / 0.751827, 0.0, 1.0)
+        perceptual = torch.clamp(pq / max(PQ_1000_NITS_REF, 1e-6), 0.0, 1.0)
         return perceptual, nits
 
     nits = torch.pow(sig, 2.4) * 100.0
