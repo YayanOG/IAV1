@@ -51,6 +51,7 @@ STATE_ORACLE_ROUND_PREFIX = "ORÁCULO AV1 + RONDA"
 STATE_TRAINING = "ENTRENANDO EN GPU"
 STATE_TRAINING_PREFETCH_PREFIX = "ENTRENANDO EN GPU (+ PREFETCH R"
 STATE_STOPPING = "DETENIENDO DE FORMA SEGURA..."
+STATE_EARLY_STOP = "COMPLETADO (EARLY STOP)"
 
 _TELEMETRY_V2_RE = re.compile(
     r"\[ROUND\s+(?P<round>\d+)\s+\|\s+PATCHES\s+(?P<patches>\d+)\s+\|\s+CACHE\s+(?P<cache_gb>[0-9.]+)\s+GB\]\s+"
@@ -106,6 +107,7 @@ def build_trainer_command(
     epochs_per_round: int = 8,
     batch_size: int = 64,
     max_cache_gb: float = 4.0,
+    early_stop_patience_rounds: int = 6,
     resume: bool = True,
     rebuild_cache: bool = False,
     reset: bool = False,
@@ -128,6 +130,8 @@ def build_trainer_command(
         str(max(1, int(batch_size))),
         "--max-cache-gb",
         f"{float(max_cache_gb):.2f}",
+        "--early-stop-patience-rounds",
+        str(max(0, int(early_stop_patience_rounds))),
         "--custom-dir",
         str(custom_dir),
         "--cache-dir",
@@ -169,14 +173,15 @@ class TrainerStudioApp:
     def __init__(self, root: tk.Tk, autostart: bool = False) -> None:
         self.root = root
         self.root.title("IAV1 Trainer Studio — v0.2 Oráculo AV1 + RTX CUDA")
-        self.root.geometry("980x740")
-        self.root.minsize(840, 620)
+        self.root.geometry("1040x740")
+        self.root.minsize(920, 620)
         self.root.configure(bg=self.BG)
 
         self.proc: Optional[subprocess.Popen[str]] = None
         self.log_queue: "queue.Queue[str]" = queue.Queue()
         self.is_closing = False
         self.stop_requested = False
+        self.early_stopped = False
         self._close_deadline_ms = 0
         self._prefetch_round: Optional[str] = None
 
@@ -189,6 +194,7 @@ class TrainerStudioApp:
         self.epochs_per_round_var = tk.StringVar(value="8")
         self.batch_size_var = tk.StringVar(value="64")
         self.epochs_var = tk.StringVar(value="0")
+        self.early_stop_rounds_var = tk.StringVar(value="6")
 
         # Telemetry cards
         self.round_var = tk.StringVar(value="0")
@@ -332,6 +338,7 @@ class TrainerStudioApp:
         self._add_spin_field(row2, "Épocas / Ronda:", self.epochs_per_round_var, width=4)
         self._add_spin_field(row2, "Batch Size:", self.batch_size_var, width=4)
         self._add_spin_field(row2, "Épocas (0=∞):", self.epochs_var, width=4)
+        self._add_spin_field(row2, "Early Stop (Rondas, 0=off):", self.early_stop_rounds_var, width=4)
 
         tk.Checkbutton(
             row2,
@@ -428,12 +435,14 @@ class TrainerStudioApp:
             relief=tk.FLAT,
             justify=tk.CENTER,
         )
-        entry.pack(side=tk.LEFT, padx=(0, 12), ipady=3)
+        entry.pack(side=tk.LEFT, padx=(0, 8), ipady=3)
 
     def _set_state(self, state: str) -> None:
         self.status_var.set(state)
         if state == STATE_TRAINING or state.startswith(STATE_TRAINING_PREFETCH_PREFIX):
             bg = self.GREEN
+        elif state == STATE_EARLY_STOP:
+            bg = self.BLUE
         elif state == STATE_STOPPING:
             bg = self.RED
         elif state == STATE_VAL_FIXED or state.startswith(STATE_ORACLE_ROUND_PREFIX):
@@ -508,8 +517,15 @@ class TrainerStudioApp:
             epochs = 0
             self.epochs_var.set("0")
 
+        try:
+            early_stop_rounds = max(0, int(self.early_stop_rounds_var.get()))
+        except ValueError:
+            early_stop_rounds = 6
+            self.early_stop_rounds_var.set("6")
+
         DEFAULT_STOP_FILE.unlink(missing_ok=True)
         self.stop_requested = False
+        self.early_stopped = False
 
         rebuild_cache = bool(self.rebuild_cache_var.get())
         cmd = build_trainer_command(
@@ -519,6 +535,7 @@ class TrainerStudioApp:
             epochs_per_round=epochs_per_round,
             batch_size=batch_size,
             max_cache_gb=cache_gb,
+            early_stop_patience_rounds=early_stop_rounds,
             resume=not reset_requested,
             rebuild_cache=rebuild_cache,
             reset=reset_requested,
@@ -593,7 +610,10 @@ class TrainerStudioApp:
                 self.proc = None
                 self.stop_requested = False
                 self._prefetch_round = None
-                self._set_state(STATE_READY)
+                if self.early_stopped and rc == 0:
+                    self._set_state(STATE_EARLY_STOP)
+                else:
+                    self._set_state(STATE_READY)
                 self.btn_start.configure(state=tk.NORMAL)
                 self.btn_stop.configure(state=tk.DISABLED)
                 if self.is_closing:
@@ -613,10 +633,14 @@ class TrainerStudioApp:
         self.root.after(100, self._poll_queue_and_process)
 
     def _handle_telemetry_line(self, line: str) -> None:
-        if "[STOP]" in line:
+        if "[EARLY STOP]" in line:
+            self._prefetch_round = None
+            self.early_stopped = True
+            self._set_state(STATE_EARLY_STOP)
+        elif "[STOP]" in line:
             self._prefetch_round = None
             self._set_state(STATE_STOPPING)
-        elif not self.stop_requested:
+        elif not self.stop_requested and not self.early_stopped:
             pm_start = _PREFETCH_START_RE.search(line)
             pm_done = _PREFETCH_DONE_RE.search(line)
             if pm_start:

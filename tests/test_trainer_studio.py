@@ -516,3 +516,248 @@ def test_trainer_gui_prefetch_status_indicator() -> None:
         assert app.status_var.get() == trainer_gui.STATE_TRAINING
     finally:
         root.destroy()
+
+
+def test_early_stop_stagnation_and_overfit_cancel_prefetcher_and_exit_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify Early Stop triggers on Val(EMA) stagnation and on overfit gap, cancels prefetcher, preserves best ONNX, and exits 0."""
+    torch = pytest.importorskip("torch")
+
+    # 1) Stagnation test in streaming mode via CLI main() -> exit code 0, prefetcher cancelled, best ONNX intact
+    custom_dir = tmp_path / "empty_samples"
+    custom_dir.mkdir()
+    cache_dir = tmp_path / "patch_cache"
+    ckpt_path = tmp_path / "checkpoints" / "last_checkpoint.pt"
+    pt_path = tmp_path / "model.pt"
+    onnx_path = tmp_path / "model.onnx"
+    stop_file = tmp_path / "STOP_TRAINING"
+
+    # Cap synthetic patch counts during test so streaming + prefetcher + CLI main() run in a few seconds
+    orig_build_val = train_perceptual_net.build_or_load_fixed_val
+    orig_build_round = train_perceptual_net.build_or_load_train_round
+
+    def _fast_build_val(*args, **kwargs):
+        kwargs["target_val_patches"] = 6
+        kwargs["min_synthetic_per_hdr"] = 2
+        return orig_build_val(*args, **kwargs)
+
+    def _fast_build_round(*args, **kwargs):
+        kwargs["target_round_patches"] = 6
+        kwargs["min_synthetic_per_hdr"] = 2
+        return orig_build_round(*args, **kwargs)
+
+    monkeypatch.setattr(train_perceptual_net, "build_or_load_fixed_val", _fast_build_val)
+    monkeypatch.setattr(train_perceptual_net, "build_or_load_train_round", _fast_build_round)
+
+    # Val(EMA): epoch 1 improves (0.50 -> best), epochs 2 & 3 stagnate (0.5005, 0.5002 -> >= best - 0.002)
+    val_seq_stagnation = iter([(0.50, 80.0, 0.0), (0.5005, 80.0, 0.0), (0.5002, 80.0, 0.0), (0.5001, 80.0, 0.0)])
+    monkeypatch.setattr(
+        train_perceptual_net,
+        "_evaluate_loader_ema",
+        lambda *_args, **_kwargs: next(val_seq_stagnation),
+    )
+
+    cancel_calls: List[int] = []
+    orig_cancel = train_perceptual_net._RoundPrefetcher.cancel_pending
+
+    def _spy_cancel(self: train_perceptual_net._RoundPrefetcher) -> None:
+        cancel_calls.append(1)
+        orig_cancel(self)
+
+    monkeypatch.setattr(train_perceptual_net._RoundPrefetcher, "cancel_pending", _spy_cancel)
+
+    export_calls: List[int] = []
+    orig_export = train_perceptual_net._export_onnx_atomic
+
+    def _spy_export(net: train_perceptual_net.IAV1PerceptualNet, path: Path) -> None:
+        export_calls.append(1)
+        orig_export(net, path)
+
+    monkeypatch.setattr(train_perceptual_net, "_export_onnx_atomic", _spy_export)
+
+    rc = train_perceptual_net.main(
+        [
+            "--device", "cpu",
+            "--epochs", "0",
+            "--epochs-per-round", "1",
+            "--batch-size", "4",
+            "--custom-dir", str(custom_dir),
+            "--cache-dir", str(cache_dir),
+            "--max-cache-gb", "0.25",
+            "--checkpoint", str(ckpt_path),
+            "--save-pt", str(pt_path),
+            "--export-onnx", str(onnx_path),
+            "--stop-file", str(stop_file),
+            "--early-stop-patience-rounds", "2",
+            "--early-stop-min-delta", "0.002",
+            "--overfit-gap", "0.25",
+            "--seed", "31",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "[EARLY STOP]" in out
+    assert "sin mejora" in out
+    assert len(cancel_calls) >= 1
+    assert len(export_calls) == 1  # Only exported on epoch 1 (best); preserved intact on early stop
+    assert onnx_path.is_file()
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    assert int(ckpt["epoch"]) == 3
+    assert int(ckpt["epochs_without_improvement"]) == 2
+    assert bool(ckpt["early_stopped"]) is True
+
+    # Manual resume after Early Stop must reset counters so training does not stop immediately on epoch 4
+    val_seq_resume = iter([(0.51, 80.0, 0.0)])
+    monkeypatch.setattr(
+        train_perceptual_net,
+        "_evaluate_loader_ema",
+        lambda *_args, **_kwargs: next(val_seq_resume),
+    )
+    resumed_losses = train_perceptual_net.train_pytorch(
+        epochs=1,
+        epochs_per_round=1,
+        batch_size=4,
+        device="cpu",
+        save_pt=pt_path,
+        export_onnx=None,
+        checkpoint_path=ckpt_path,
+        resume=True,
+        stop_file=stop_file,
+        custom_dir=custom_dir,
+        cache_dir=cache_dir,
+        max_cache_gb=0.25,
+        target_val_patches=6,
+        target_round_patches=6,
+        early_stop_patience_rounds=2,
+        early_stop_min_delta=0.002,
+        overfit_gap=0.25,
+        augment=False,
+    )
+    out_resume = capsys.readouterr().out
+    assert len(resumed_losses) == 1
+    assert "Resetting Early Stop counters" in out_resume
+    assert "[EARLY STOP]" not in out_resume
+    ckpt_resumed = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    assert int(ckpt_resumed["epoch"]) == 4
+    assert int(ckpt_resumed["epochs_without_improvement"]) == 1
+    assert bool(ckpt_resumed["early_stopped"]) is False
+
+    # 2) Overfit gap test: val_loss - train_loss > overfit_gap sustained for 2 rounds (2 * epochs_per_round)
+    samples = train_perceptual_net._build_training_samples(num_samples=8, width=256, height=256, seed=77)
+    ckpt_overfit = tmp_path / "checkpoints" / "overfit_ckpt.pt"
+    pt_overfit = tmp_path / "overfit.pt"
+    # Epoch 1: sets best_val_loss = 1.0; Epochs 2 & 3: huge val_loss = 100.0 -> (val - train) >> 0.25 for 2 rounds (epr=1)
+    val_seq_overfit = iter([(1.0, 80.0, 0.0), (100.0, 80.0, 0.0), (101.0, 80.0, 0.0), (102.0, 80.0, 0.0)])
+    monkeypatch.setattr(
+        train_perceptual_net,
+        "_evaluate_loader_ema",
+        lambda *_args, **_kwargs: next(val_seq_overfit),
+    )
+    overfit_losses = train_perceptual_net.train_pytorch(
+        samples=samples,
+        epochs=0,
+        epochs_per_round=1,
+        batch_size=4,
+        device="cpu",
+        save_pt=pt_overfit,
+        export_onnx=None,
+        checkpoint_path=ckpt_overfit,
+        resume=False,
+        stop_file=stop_file,
+        early_stop_patience_rounds=10,
+        early_stop_min_delta=0.002,
+        overfit_gap=0.25,
+        augment=False,
+    )
+    out_overfit = capsys.readouterr().out
+    assert len(overfit_losses) == 3
+    assert "[EARLY STOP]" in out_overfit
+    assert "Sobreajuste detectado" in out_overfit
+    ckpt_ov = torch.load(ckpt_overfit, map_location="cpu", weights_only=False)
+    assert int(ckpt_ov["overfit_streak"]) == 2
+    assert bool(ckpt_ov["early_stopped"]) is True
+
+
+def test_legacy_checkpoint_compatibility_without_early_stop_fields(tmp_path: Path) -> None:
+    """Verify loading an older last_checkpoint.pt lacking early-stop fields succeeds cleanly."""
+    torch = pytest.importorskip("torch")
+
+    samples = train_perceptual_net._build_training_samples(num_samples=8, width=256, height=256, seed=55)
+    legacy_ckpt = tmp_path / "checkpoints" / "last_checkpoint.pt"
+    legacy_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    net = train_perceptual_net.IAV1PerceptualNet()
+    opt = torch.optim.AdamW(net.parameters(), lr=1e-3)
+
+    # Save legacy payload WITHOUT epochs_without_improvement, overfit_streak, early_stopped, custom_samples_count
+    torch.save(
+        {
+            "round_idx": 3,
+            "epoch": 24,
+            "best_val_loss": 0.42,
+            "model_state_dict": net.state_dict(),
+            "ema_state_dict": net.state_dict(),
+            "optimizer_state_dict": opt.state_dict(),
+            "scheduler_state_dict": None,
+            "scaler_state_dict": None,
+        },
+        legacy_ckpt,
+    )
+
+    losses = train_perceptual_net.train_pytorch(
+        samples=samples,
+        epochs=1,
+        epochs_per_round=8,
+        batch_size=4,
+        device="cpu",
+        save_pt=tmp_path / "legacy_model.pt",
+        export_onnx=None,
+        checkpoint_path=legacy_ckpt,
+        resume=True,
+        stop_file=tmp_path / "STOP_TRAINING",
+        early_stop_patience_rounds=6,
+        augment=False,
+    )
+    assert len(losses) == 1
+    upgraded = torch.load(legacy_ckpt, map_location="cpu", weights_only=False)
+    assert int(upgraded["epoch"]) == 25
+    assert "epochs_without_improvement" in upgraded
+    assert "overfit_streak" in upgraded
+    assert bool(upgraded["early_stopped"]) is False
+
+
+def test_trainer_gui_early_stop_control_and_status_banner() -> None:
+    """Verify Early Stop CLI flag forwarding and COMPLETADO (EARLY STOP) banner parsing in trainer_gui."""
+    cmd = trainer_gui.build_trainer_command(
+        python_exe=Path("python.exe"),
+        device="cuda",
+        epochs=0,
+        epochs_per_round=8,
+        batch_size=64,
+        max_cache_gb=4.0,
+        early_stop_patience_rounds=6,
+    )
+    assert "--early-stop-patience-rounds" in cmd
+    idx = cmd.index("--early-stop-patience-rounds")
+    assert cmd[idx + 1] == "6"
+
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"No GUI display available: {exc}")
+
+    root.withdraw()
+    try:
+        app = trainer_gui.TrainerStudioApp(root, autostart=False)
+        assert app.early_stop_rounds_var.get() == "6"
+        app._handle_telemetry_line(
+            "[EARLY STOP] Val(EMA) sin mejora >= 0.0020 durante 48 épocas (6 rondas). Checkpoint guardado."
+        )
+        assert app.early_stopped is True
+        assert app.status_var.get() == trainer_gui.STATE_EARLY_STOP
+        assert app.status_var.get() == "COMPLETADO (EARLY STOP)"
+        assert app.status_badge.cget("bg") == app.BLUE
+    finally:
+        root.destroy()

@@ -395,8 +395,12 @@ def _save_checkpoint_atomic(
     epoch: int,
     best_val_loss: float,
     save_pt: Optional[Path] = None,
+    epochs_without_improvement: int = 0,
+    overfit_streak: int = 0,
+    early_stopped: bool = False,
+    custom_samples_count: Optional[int] = None,
 ) -> None:
-    """Atomically write full training checkpoint (including EMA, scheduler, and round_idx)."""
+    """Atomically write full training checkpoint (including EMA, scheduler, round_idx, and early-stop state)."""
     import torch  # type: ignore[import-not-found]
 
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -405,6 +409,10 @@ def _save_checkpoint_atomic(
         "round_idx": int(round_idx),
         "epoch": int(epoch),
         "best_val_loss": float(best_val_loss),
+        "epochs_without_improvement": int(epochs_without_improvement),
+        "overfit_streak": int(overfit_streak),
+        "early_stopped": bool(early_stopped),
+        "custom_samples_count": int(custom_samples_count) if custom_samples_count is not None else None,
         "model_state_dict": net.state_dict(),
         "ema_state_dict": ema_model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
@@ -676,7 +684,8 @@ def _init_training_state(
     checkpoint_path: Path,
     resume: bool,
     reset: bool,
-) -> Tuple[Any, Any, Any, Any, Any, int, int, float]:
+    custom_samples_count: Optional[int] = None,
+) -> Tuple[Any, Any, Any, Any, Any, int, int, float, int, int]:
     """Initialize model, EMA model, AdamW, CosineAnnealingWarmRestarts, scaler, and resume state."""
     import torch  # type: ignore[import-not-found]
 
@@ -696,6 +705,8 @@ def _init_training_state(
     start_round = 0
     start_epoch = 0
     best_val_loss = float("inf")
+    epochs_without_improvement = 0
+    overfit_streak = 0
 
     if reset and checkpoint_path.is_file():
         checkpoint_path.unlink(missing_ok=True)
@@ -723,13 +734,48 @@ def _init_training_state(
         start_round = int(ckpt.get("round_idx", 0))
         start_epoch = int(ckpt.get("epoch", 0))
         best_val_loss = float(ckpt.get("best_val_loss", float("inf")))
+        epochs_without_improvement = int(ckpt.get("epochs_without_improvement", 0))
+        overfit_streak = int(ckpt.get("overfit_streak", 0))
+        prev_early_stopped = bool(ckpt.get("early_stopped", False))
+        prev_samples_count = ckpt.get("custom_samples_count", None)
+
+        reset_reasons: List[str] = []
+        if prev_early_stopped:
+            reset_reasons.append("previous session ended via Early Stop")
+        if (
+            custom_samples_count is not None
+            and prev_samples_count is not None
+            and int(custom_samples_count) > int(prev_samples_count)
+        ):
+            reset_reasons.append(
+                f"new clips detected in custom_samples/ ({int(prev_samples_count)} -> {int(custom_samples_count)})"
+            )
+        if reset_reasons:
+            epochs_without_improvement = 0
+            overfit_streak = 0
+            print(
+                f"[RESUME] Resetting Early Stop counters ({'; '.join(reset_reasons)}).",
+                flush=True,
+            )
+
         print(
             f"[RESUME] Loaded checkpoint at round {start_round}, epoch {start_epoch} "
             f"(best val_loss: {best_val_loss:.4f}) on {dev}.",
             flush=True,
         )
 
-    return net, ema_model, optimizer, scheduler, scaler, start_round, start_epoch, best_val_loss
+    return (
+        net,
+        ema_model,
+        optimizer,
+        scheduler,
+        scaler,
+        start_round,
+        start_epoch,
+        best_val_loss,
+        epochs_without_improvement,
+        overfit_streak,
+    )
 
 
 def train_pytorch(
@@ -754,8 +800,11 @@ def train_pytorch(
     rebuild_cache: bool = False,
     target_val_patches: int = 1200,
     target_round_patches: int = 6000,
+    early_stop_patience_rounds: int = 6,
+    early_stop_min_delta: float = 0.002,
+    overfit_gap: float = 0.25,
 ) -> List[float]:
-    """Train ``IAV1PerceptualNet`` with EMA, AMP, grad clipping, and double-buffered multi-round streaming."""
+    """Train ``IAV1PerceptualNet`` with EMA, AMP, grad clipping, double-buffered streaming, and smart Early Stop."""
     import torch  # type: ignore[import-not-found]
     import torch.nn as nn  # type: ignore[import-not-found]
     from torch.utils.data import DataLoader, TensorDataset  # type: ignore[import-not-found]
@@ -766,7 +815,24 @@ def train_pytorch(
         torch.backends.cudnn.benchmark = True
         torch.cuda.reset_peak_memory_stats(dev)
 
-    net, ema_model, optimizer, scheduler, scaler, current_round, start_epoch, best_val_loss = _init_training_state(
+    streaming_mode = (samples is None and cache_dataset is None)
+    c_dir_for_count = custom_dir if custom_dir is not None else (DEFAULT_CUSTOM_DIR if streaming_mode else None)
+    custom_samples_count: Optional[int] = (
+        len(list_custom_samples(c_dir_for_count)) if c_dir_for_count is not None else None
+    )
+
+    (
+        net,
+        ema_model,
+        optimizer,
+        scheduler,
+        scaler,
+        current_round,
+        start_epoch,
+        best_val_loss,
+        epochs_without_improvement,
+        overfit_streak,
+    ) = _init_training_state(
         dev=dev,
         use_cuda=use_cuda,
         lr=lr,
@@ -774,11 +840,11 @@ def train_pytorch(
         checkpoint_path=checkpoint_path,
         resume=resume,
         reset=reset,
+        custom_samples_count=custom_samples_count,
     )
     _, autocast_fn = _make_amp_objects(use_cuda)
     ce_fn = nn.CrossEntropyLoss()
 
-    streaming_mode = (samples is None and cache_dataset is None)
     val_dataset: Optional[Any] = None
     train_dataset: Optional[Any] = None
     train_loader: Optional[Any] = None
@@ -886,6 +952,12 @@ def train_pytorch(
     active_train_split: Optional[MemmapPatchSplit] = cache_dataset.train_split if cache_dataset is not None else None
     epochs_in_round = 0
     epr = max(1, int(epochs_per_round))
+    patience_rounds = max(0, int(early_stop_patience_rounds))
+    min_delta = max(0.0, float(early_stop_min_delta))
+    max_overfit_gap = float(overfit_gap)
+    early_stop_enabled = patience_rounds > 0
+    patience_epochs = patience_rounds * epr
+    overfit_patience_epochs = 2 * epr
     will_rotate_rounds = bool(continuous_mode or epochs > epr)
     round_budget_fraction = 0.5 if will_rotate_rounds else 1.0
 
@@ -897,6 +969,10 @@ def train_pytorch(
                 _save_checkpoint_atomic(
                     checkpoint_path, net, ema_model, optimizer, scheduler, scaler,
                     current_round, current_epoch, best_val_loss, save_pt=save_pt,
+                    epochs_without_improvement=epochs_without_improvement,
+                    overfit_streak=overfit_streak,
+                    early_stopped=False,
+                    custom_samples_count=custom_samples_count,
                 )
                 if export_onnx is not None and not export_onnx.is_file():
                     _export_onnx_atomic(ema_model, export_onnx)
@@ -1014,9 +1090,42 @@ def train_pytorch(
             val_loss, val_acc, mean_dqp = _evaluate_loader_ema(ema_model, val_loader, dev, ce_fn, autocast_fn)
             epoch_losses.append(train_loss)
 
-            improved = val_loss < best_val_loss
+            prev_best = best_val_loss
+            improved = bool(np.isfinite(val_loss) and val_loss < prev_best)
+            significant_improvement = bool(
+                np.isfinite(val_loss)
+                and ((not np.isfinite(prev_best)) or (val_loss < (prev_best - min_delta)))
+            )
             if improved:
                 best_val_loss = val_loss
+
+            if not stopped_mid_epoch:
+                if significant_improvement:
+                    epochs_without_improvement = 0
+                else:
+                    epochs_without_improvement += 1
+
+                if improved:
+                    overfit_streak = 0
+                elif max_overfit_gap > 0.0 and np.isfinite(val_loss) and (val_loss - train_loss) > max_overfit_gap:
+                    overfit_streak += 1
+                else:
+                    overfit_streak = 0
+
+            early_stop_reason: Optional[str] = None
+            if early_stop_enabled and not stopped_mid_epoch:
+                if epochs_without_improvement >= patience_epochs:
+                    early_stop_reason = (
+                        f"Val(EMA) sin mejora >= {min_delta:.4f} durante "
+                        f"{epochs_without_improvement} épocas ({patience_rounds} rondas) "
+                        f"[Val(EMA): {val_loss:.4f}, Best: {best_val_loss:.4f}]."
+                    )
+                elif max_overfit_gap > 0.0 and overfit_streak >= overfit_patience_epochs:
+                    gap_now = val_loss - train_loss
+                    early_stop_reason = (
+                        f"Sobreajuste detectado: brecha Val(EMA)-Train = {gap_now:.4f} > {max_overfit_gap:.4f} "
+                        f"sostenida durante {overfit_streak} épocas (2 rondas) sin mejorar Best ({best_val_loss:.4f})."
+                    )
 
             vram_mb = (
                 float(torch.cuda.max_memory_allocated(dev)) / (1024.0 * 1024.0)
@@ -1050,11 +1159,26 @@ def train_pytorch(
                 epoch=current_epoch,
                 best_val_loss=best_val_loss,
                 save_pt=save_pt if (improved or not save_pt.is_file()) else None,
+                epochs_without_improvement=epochs_without_improvement,
+                overfit_streak=overfit_streak,
+                early_stopped=early_stop_reason is not None,
+                custom_samples_count=custom_samples_count,
             )
 
             if export_onnx is not None and (improved or not export_onnx.is_file()):
                 _export_onnx_atomic(ema_model, export_onnx)
                 print(f"[EXPORT] Updated EMA ONNX -> {export_onnx}", flush=True)
+
+            if early_stop_reason is not None:
+                if prefetcher is not None:
+                    prefetcher.cancel_pending()
+                print(
+                    f"[EARLY STOP] {early_stop_reason} "
+                    f"Checkpoint guardado -> {checkpoint_path}. "
+                    f"Mejor modelo ONNX conservado intacto.",
+                    flush=True,
+                )
+                break
 
             if stopped_mid_epoch:
                 if prefetcher is not None:
@@ -1181,6 +1305,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=str(DEFAULT_MODELS_DIR / "iav1_perceptual_v02.npz"),
         help="Output NumPy fallback weights path.",
     )
+    parser.add_argument(
+        "--early-stop-patience-rounds",
+        type=int,
+        default=6,
+        help="Consecutive full rounds without Val(EMA) improvement >= min-delta before Early Stop (0 = disabled, default 6).",
+    )
+    parser.add_argument(
+        "--early-stop-min-delta",
+        type=float,
+        default=0.002,
+        help="Minimum Val(EMA) improvement over best_val_loss to reset early stopping patience (default 0.002).",
+    )
+    parser.add_argument(
+        "--overfit-gap",
+        type=float,
+        default=0.25,
+        help="Maximum tolerated (Val(EMA) - Train) gap sustained for 2 rounds without best_val_loss improvement (default 0.25).",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Deterministic RNG seed.")
     args = parser.parse_args(argv)
 
@@ -1204,6 +1346,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cache_dir=Path(args.cache_dir),
             max_cache_gb=args.max_cache_gb,
             rebuild_cache=args.rebuild_cache,
+            early_stop_patience_rounds=max(0, int(args.early_stop_patience_rounds)),
+            early_stop_min_delta=max(0.0, float(args.early_stop_min_delta)),
+            overfit_gap=float(args.overfit_gap),
         )
         final_loss = losses[-1] if losses else 0.0
         print(f"[PyTorch] Training session finished cleanly. Last train loss: {final_loss:.4f}", flush=True)
