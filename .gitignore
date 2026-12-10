@@ -19,6 +19,8 @@ custom_samples/
 temp/
 temp/STOP_TRAINING
 temp/patch_cache/
+temp/studio_benchmarks.json
+temp/studio_frames/
 tmp/
 benchmark_results/
 synthetic_samples/

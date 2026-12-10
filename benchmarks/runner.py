@@ -33,6 +33,7 @@ class RDPoint:
     psnr_avg: Optional[float]
     ssim_all: Optional[float]
     avg_analysis_ms: float = 0.0
+    output_path: Optional[str] = None
 
 
 @dataclass
@@ -116,6 +117,7 @@ def run_benchmark(
     bit_depth: int = 10,
     device: str = "auto",
     bin_dir: Optional[Path] = None,
+    save_videos_dir: Optional[Path] = None,
 ) -> Dict[str, object]:
     """Compare Standard SVT-AV1 vs IAV1 v0.1 across multiple CRF points and export JSON + MD."""
     in_path = Path(input_path).resolve()
@@ -129,11 +131,14 @@ def run_benchmark(
         timestamp_utc=ts,
     )
 
+    if save_videos_dir is not None:
+        save_videos_dir.mkdir(parents=True, exist_ok=True)
+
     with tempfile.TemporaryDirectory(prefix="iav1_bench_") as tmp_str:
-        tmp_dir = Path(tmp_str)
+        work_dir = save_videos_dir if save_videos_dir is not None else Path(tmp_str)
         for crf in crfs:
             # 1. Standard SVT-AV1 baseline (no ROI map, no PSY tuning)
-            std_out = tmp_dir / f"std_crf{crf}.mkv"
+            std_out = work_dir / f"std_crf{crf}.mkv"
             std_res = encode_video(
                 input_path=in_path,
                 output_path=std_out,
@@ -159,11 +164,12 @@ def run_benchmark(
                     ssimulacra2=std_q.ssimulacra2,
                     psnr_avg=std_q.psnr_avg,
                     ssim_all=std_q.ssim_all,
+                    output_path=str(std_out) if save_videos_dir is not None else None,
                 )
             )
 
             # 2. IAV1 v0.1 (perceptual Delta-QP ROI + SVT-AV1-PSY tuning)
-            iav1_out = tmp_dir / f"iav1_crf{crf}.mkv"
+            iav1_out = work_dir / f"iav1_crf{crf}.mkv"
             iav1_res = encode_video(
                 input_path=in_path,
                 output_path=iav1_out,
@@ -190,6 +196,7 @@ def run_benchmark(
                     psnr_avg=iav1_q.psnr_avg,
                     ssim_all=iav1_q.ssim_all,
                     avg_analysis_ms=iav1_res.avg_analysis_ms,
+                    output_path=str(iav1_out) if save_videos_dir is not None else None,
                 )
             )
 

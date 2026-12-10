@@ -1,0 +1,429 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IAV1 Studio — YayanOG</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- BARRA SUPERIOR ESTILO HANDBRAKE -->
+    <header class="toolbar" role="banner">
+      <div class="toolbar-left">
+        <div class="brand" aria-label="IAV1 Studio">
+          <span class="brand-mark" aria-hidden="true">IA</span>
+          <div class="brand-text">
+            <strong>IAV1 Studio</strong>
+            <small>Exclusivo AV1 Neural · YayanOG</small>
+          </div>
+        </div>
+
+        <div class="toolbar-actions">
+          <button id="btn-open-video" class="tool-btn tool-btn-primary" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+            <span>Abrir Video</span>
+          </button>
+
+          <button id="btn-start-encode" class="tool-btn tool-btn-start" type="button" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor"/></svg>
+            <span>Iniciar Codificación</span>
+          </button>
+
+          <button id="btn-stop-job" class="tool-btn tool-btn-stop" type="button" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>
+            <span>Detener</span>
+          </button>
+
+          <button id="btn-quick-benchmark" class="tool-btn tool-btn-accent" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M7 16V9m5 7V5m5 11v-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <span>Benchmark AV1 vs IAV1</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="toolbar-right">
+        <div id="model-badge" class="model-pill model-loading" title="Verificando modelo ONNX...">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="model-badge-text">Verificando IA...</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- FRANJA DE ORIGEN (SOURCE) -->
+    <section class="source-strip" aria-label="Origen del video">
+      <div class="source-main">
+        <span class="strip-label">Origen:</span>
+        <span id="source-filename" class="source-name placeholder">Ningún video abierto — pulsa «Abrir Video» o elige un clip</span>
+        <div id="source-pills" class="meta-pills" aria-live="polite"></div>
+      </div>
+
+      <div class="source-range">
+        <label class="range-label" for="range-mode">Rango:</label>
+        <select id="range-mode" class="compact-select">
+          <option value="full" selected>Todo el video</option>
+          <option value="seconds">Segundos</option>
+        </select>
+        <div id="range-seconds-box" class="range-seconds hidden">
+          <span>De</span>
+          <input id="range-start" type="number" min="0" step="0.5" value="0" aria-label="Segundo inicial">
+          <span>a</span>
+          <input id="range-end" type="number" min="1" step="0.5" value="15" aria-label="Segundo final">
+          <span>s</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- PESTAÑAS CENTRALES -->
+    <nav class="tabs-bar" role="tablist" aria-label="Secciones de IAV1 Studio">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="encode" id="tab-btn-encode" type="button">
+        Codificar
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="benchmark" id="tab-btn-benchmark" type="button">
+        Benchmark (AV1 vs IAV1)
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="compare" id="tab-btn-compare" type="button">
+        Comparador Visual A/B
+      </button>
+    </nav>
+
+    <!-- CONTENIDO PRINCIPAL -->
+    <main class="workspace">
+      <!-- TAB 1: CODIFICAR -->
+      <section id="panel-encode" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-encode">
+        <div class="grid-two">
+          <!-- Tarjeta Motor y Perfil -->
+          <div class="card">
+            <h2 class="card-title">Motor y Perfil IAV1</h2>
+
+            <div class="field-group">
+              <span class="field-label">Motor de Codificación</span>
+              <div class="engine-selector" role="radiogroup" aria-label="Motor de codificación">
+                <label class="engine-option active" data-engine="iav1_neural">
+                  <input type="radio" name="engine" value="iav1_neural" checked>
+                  <div class="engine-body">
+                    <strong>IAV1 Neural (ONNX)</strong>
+                    <small>Mapa perceptual Delta-QP + SVT-AV1-PSY</small>
+                  </div>
+                </label>
+                <label class="engine-option" data-engine="svt_standard">
+                  <input type="radio" name="engine" value="svt_standard">
+                  <div class="engine-body">
+                    <strong>SVT-AV1 Estándar</strong>
+                    <small>Referencia base sin ROI ni tuning PSY</small>
+                  </div>
+                </label>
+              </div>
+            </div>
+
+            <div class="form-row-two">
+              <div class="field-group">
+                <label class="field-label" for="encode-mode">Modo</label>
+                <select id="encode-mode" class="input-control">
+                  <option value="vod" selected>VOD (Calidad / CRF)</option>
+                  <option value="live">Live (Streaming / CBR)</option>
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="encode-bitdepth">Profundidad de Color</label>
+                <select id="encode-bitdepth" class="input-control">
+                  <option value="10" selected>10-bit (Recomendado)</option>
+                  <option value="8">8-bit</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="form-row-two">
+              <div class="field-group">
+                <label class="field-label" for="encode-device">Dispositivo Analizador IA</label>
+                <select id="encode-device" class="input-control">
+                  <option value="auto" selected>Auto (GPU si disponible)</option>
+                  <option value="cuda">CUDA (GPU NVIDIA)</option>
+                  <option value="cpu">CPU</option>
+                </select>
+              </div>
+
+              <div class="field-group checkbox-align">
+                <label class="checkbox-label" for="encode-archival12">
+                  <input id="encode-archival12" type="checkbox">
+                  <span>12-bit Archivo (libaom-av1)</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tarjeta Calidad y Preset -->
+          <div class="card">
+            <h2 class="card-title">Calidad y Velocidad</h2>
+
+            <div class="field-group">
+              <div class="slider-header">
+                <label class="field-label" for="encode-preset">Preset SVT-AV1</label>
+                <span id="encode-preset-val" class="value-badge">Preset 6</span>
+              </div>
+              <input id="encode-preset" type="range" min="-1" max="13" step="1" value="6">
+              <div class="slider-hints">
+                <span>← Mayor calidad (lento)</span>
+                <span>Equilibrado (6)</span>
+                <span>Más rápido →</span>
+              </div>
+            </div>
+
+            <div id="vod-crf-group" class="field-group">
+              <div class="slider-header">
+                <label class="field-label" for="encode-crf">Calidad Constante (CRF)</label>
+                <span id="encode-crf-val" class="value-badge">CRF 26</span>
+              </div>
+              <input id="encode-crf" type="range" min="1" max="70" step="1" value="26">
+              <div class="slider-hints">
+                <span>← Máxima fidelidad (1)</span>
+                <span>Dulce (24–32)</span>
+                <span>Más compresión (70) →</span>
+              </div>
+            </div>
+
+            <div id="live-bitrate-group" class="field-group hidden">
+              <label class="field-label" for="encode-bitrate">Bitrate Objetivo (kbps — CBR)</label>
+              <input id="encode-bitrate" class="input-control" type="number" min="300" max="100000" step="250" value="6000">
+            </div>
+
+            <div class="summary-box">
+              <div class="summary-row">
+                <span>Resumen:</span>
+                <strong id="encode-summary-text">IAV1 Neural · VOD · Preset 6 · CRF 26 · 10-bit</strong>
+              </div>
+              <div class="summary-row">
+                <span>Archivo resultante:</span>
+                <code id="encode-preview-file">—</code>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Registro desplegable opcional -->
+        <details id="log-details" class="log-drawer">
+          <summary>Registro de proceso (CLI en vivo)</summary>
+          <pre id="job-log-output" class="log-pre">Esperando inicio de tarea...</pre>
+        </details>
+      </section>
+
+      <!-- TAB 2: BENCHMARK -->
+      <section id="panel-benchmark" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-benchmark">
+        <div class="card bench-controls-card">
+          <div class="bench-controls-grid">
+            <div class="field-group">
+              <label class="field-label" for="bench-clip-select">Clip de prueba (`custom_samples/` o video abierto)</label>
+              <div class="inline-picker">
+                <select id="bench-clip-select" class="input-control"></select>
+                <button id="btn-bench-browse" class="btn-secondary" type="button">Explorar...</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="bench-crfs">CRFs a comparar</label>
+              <select id="bench-crfs" class="input-control">
+                <option value="30" selected>Rápido — CRF 30</option>
+                <option value="26,34">2 Puntos — CRF 26, 34</option>
+                <option value="24,30,36">BD-Rate 3 Puntos — 24, 30, 36</option>
+                <option value="24,30,36,42">BD-Rate Completo — 24, 30, 36, 42</option>
+              </select>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="bench-preset">Preset</label>
+              <select id="bench-preset" class="input-control">
+                <option value="4">4 (Alta calidad)</option>
+                <option value="6">6 (VOD Equilibrado)</option>
+                <option value="8" selected>8 (Rápido)</option>
+                <option value="10">10 (Muy rápido)</option>
+              </select>
+            </div>
+
+            <div class="field-group bench-run-wrap">
+              <button id="btn-run-benchmark" class="btn-bench-hero" type="button">
+                Ejecutar Benchmark Cara a Cara
+              </button>
+            </div>
+          </div>
+          <p class="hint-text">
+            Consejo: activa <strong>Rango → Segundos (0 a 15 s)</strong> arriba si vas a probar una película 4K completa para obtener resultados en minutos.
+          </p>
+        </div>
+
+        <!-- Tarjetas comparativas -->
+        <div id="bench-results-section" class="bench-results hidden">
+          <div class="bench-results-header">
+            <h3 id="bench-results-title">Resultados del Benchmark</h3>
+            <button id="btn-send-to-compare" class="btn-secondary hidden" type="button">
+              Comparar visualmente en A/B →
+            </button>
+          </div>
+
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <span class="kpi-label">SSIMULACRA2</span>
+              <div class="kpi-compare">
+                <div><small>Estándar</small><strong id="kpi-ss2-std">—</strong></div>
+                <div><small>IAV1</small><strong id="kpi-ss2-iav1">—</strong></div>
+              </div>
+              <span id="kpi-ss2-delta" class="delta-pill neutral">—</span>
+            </div>
+
+            <div class="kpi-card">
+              <span class="kpi-label">Bitrate (kbps)</span>
+              <div class="kpi-compare">
+                <div><small>Estándar</small><strong id="kpi-br-std">—</strong></div>
+                <div><small>IAV1</small><strong id="kpi-br-iav1">—</strong></div>
+              </div>
+              <span id="kpi-br-delta" class="delta-pill neutral">—</span>
+            </div>
+
+            <div class="kpi-card">
+              <span class="kpi-label">Tamaño Final (MB)</span>
+              <div class="kpi-compare">
+                <div><small>Estándar</small><strong id="kpi-mb-std">—</strong></div>
+                <div><small>IAV1</small><strong id="kpi-mb-iav1">—</strong></div>
+              </div>
+              <span id="kpi-mb-delta" class="delta-pill neutral">—</span>
+            </div>
+
+            <div class="kpi-card">
+              <span class="kpi-label">Tiempo Total (s)</span>
+              <div class="kpi-compare">
+                <div><small>Estándar</small><strong id="kpi-time-std">—</strong></div>
+                <div><small>IAV1</small><strong id="kpi-time-iav1">—</strong></div>
+              </div>
+              <span id="kpi-time-delta" class="delta-pill neutral">—</span>
+            </div>
+          </div>
+
+          <div class="card chart-card">
+            <div class="chart-header">
+              <h4>Comparativa Visual (SVT-AV1 Estándar vs IAV1 Neural)</h4>
+              <div class="chart-legend">
+                <span class="legend-item"><i class="swatch swatch-std"></i>SVT-AV1 Estándar</span>
+                <span class="legend-item"><i class="swatch swatch-iav1"></i>IAV1 Neural</span>
+              </div>
+            </div>
+            <svg id="bench-chart-svg" class="bench-chart" viewBox="0 0 720 220" role="img" aria-label="Gráfico comparativo de benchmark"></svg>
+          </div>
+        </div>
+
+        <!-- Historial -->
+        <div class="card history-card">
+          <div class="card-header-row">
+            <h3 class="card-title">Historial de Benchmarks Guardados</h3>
+            <small class="muted">temp/studio_benchmarks.json</small>
+          </div>
+          <div class="table-wrap">
+            <table class="history-table">
+              <thead>
+                <tr>
+                  <th>Fecha</th>
+                  <th>Clip</th>
+                  <th>Rango / CRF</th>
+                  <th>SSIMULACRA2 (Std → IAV1)</th>
+                  <th>Ganancia</th>
+                  <th>Bitrate (kbps)</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="bench-history-body">
+                <tr><td colspan="7" class="empty-cell">Aún no hay benchmarks guardados.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: COMPARADOR VISUAL A/B -->
+      <section id="panel-compare" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-compare">
+        <div class="card compare-controls">
+          <div class="compare-grid">
+            <div class="field-group">
+              <label class="field-label" for="compare-video-a">Video A (Izquierda)</label>
+              <div class="inline-picker">
+                <select id="compare-video-a" class="input-control"></select>
+                <button id="btn-pick-a" class="btn-secondary" type="button">Explorar...</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="compare-video-b">Video B (Derecha)</label>
+              <div class="inline-picker">
+                <select id="compare-video-b" class="input-control"></select>
+                <button id="btn-pick-b" class="btn-secondary" type="button">Explorar...</button>
+              </div>
+            </div>
+
+            <div class="field-group compare-time-col">
+              <label class="field-label" for="compare-sec">Segundo exacto</label>
+              <input id="compare-sec" class="input-control" type="number" min="0" step="0.1" value="2.0">
+            </div>
+
+            <div class="field-group compare-action-col">
+              <button id="btn-extract-frame" class="btn-primary-inline" type="button">
+                Extraer Fotograma
+              </button>
+            </div>
+          </div>
+
+          <div class="compare-toolbar">
+            <div class="zoom-group" role="group" aria-label="Nivel de zoom">
+              <span class="field-label">Zoom:</span>
+              <button class="zoom-btn active" data-zoom="1" type="button">100%</button>
+              <button class="zoom-btn" data-zoom="2" type="button">200%</button>
+              <button class="zoom-btn" data-zoom="4" type="button">400%</button>
+            </div>
+            <div class="wipe-slider-wrap">
+              <label for="wipe-range">Cortina A/B:</label>
+              <input id="wipe-range" type="range" min="0" max="100" value="50">
+              <span id="wipe-pct">50%</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="compare-stage" class="compare-stage">
+          <div id="compare-placeholder" class="compare-placeholder">
+            Elige dos videos (ej. Original, SVT-AV1 Estándar o IAV1), indica el segundo exacto y pulsa <strong>Extraer Fotograma</strong> para inspeccionar sombras y bordes sin pérdida (PNG).
+          </div>
+          <div id="compare-viewport" class="compare-viewport hidden">
+            <div id="compare-canvas" class="compare-canvas">
+              <img id="img-frame-b" class="frame-img frame-b" alt="Fotograma Video B" draggable="false">
+              <div id="frame-a-clip" class="frame-a-clip">
+                <img id="img-frame-a" class="frame-img frame-a" alt="Fotograma Video A" draggable="false">
+              </div>
+              <div id="wipe-handle" class="wipe-handle" role="separator" aria-orientation="vertical" aria-label="Deslizador comparador A/B" tabindex="0">
+                <span class="wipe-knob" aria-hidden="true">↔</span>
+              </div>
+            </div>
+            <span id="label-a-tag" class="frame-tag tag-left">A</span>
+            <span id="label-b-tag" class="frame-tag tag-right">B</span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- FRANJA INFERIOR ESTILO HANDBRAKE -->
+    <footer class="bottom-bar" role="contentinfo">
+      <div class="dest-row">
+        <label class="strip-label" for="output-path">Guardar como:</label>
+        <input id="output-path" class="dest-input" type="text" placeholder="Ruta automática al abrir un video...">
+        <button id="btn-browse-output" class="btn-secondary" type="button">Explorar...</button>
+      </div>
+
+      <div class="progress-row">
+        <progress id="job-progress" class="studio-progress" max="100" value="0"></progress>
+        <div class="progress-meta">
+          <span id="job-stage-text">Listo</span>
+          <span id="job-elapsed-text" class="muted"></span>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

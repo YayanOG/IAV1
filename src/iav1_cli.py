@@ -145,6 +145,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         output_dir=Path(args.output_dir),
         bit_depth=args.bit_depth,
         device=args.device,
+        save_videos_dir=Path(args.save_videos_dir) if args.save_videos_dir else None,
     )
     rep = out["report"]
     assert isinstance(rep, dict)
@@ -243,6 +244,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--bit-depth", type=int, choices=[8, 10], default=10, help="Bit depth.")
     p_bm.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto", help="Analyzer backend.")
     p_bm.add_argument("--output-dir", default=str(DEFAULT_RESULTS_DIR), help="Report output directory.")
+    p_bm.add_argument(
+        "--save-videos-dir",
+        default=None,
+        help="Optional directory to keep encoded comparison videos for visual A/B inspection.",
+    )
     p_bm.set_defaults(func=_cmd_benchmark)
 
     return parser
