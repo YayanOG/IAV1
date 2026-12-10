@@ -333,3 +333,75 @@ def test_graceful_stop_ema_checkpoint_and_resume_pytorch(tmp_path: Path) -> None
 def test_ensure_hlg_module_imports() -> None:
     assert hasattr(ensure_hlg_sample, "ensure_hlg_sample")
     assert ensure_hlg_sample.DEFAULT_HLG_FILENAME == "auto_sample_hlg_4k_10bit.mkv"
+
+
+def test_round_zero_to_round_one_memmap_overwrite_on_windows(tmp_path: Path) -> None:
+    """Simulate Round 0 -> Round 1 transition: close mmap Dataset/DataLoader and overwrite train_round/yuv.npy."""
+    import gc
+
+    torch = pytest.importorskip("torch")
+    from torch.utils.data import DataLoader
+
+    custom_dir = tmp_path / "empty_samples"
+    custom_dir.mkdir()
+    cache_dir = tmp_path / "patch_cache"
+
+    # Build Round 0, open via MemmapPerceptualDataset + DataLoader, and read a batch
+    split_r0 = build_or_load_train_round(
+        round_idx=0,
+        custom_dir=custom_dir,
+        cache_dir=cache_dir,
+        max_cache_gb=0.25,
+        target_round_patches=6,
+        min_synthetic_per_hdr=2,
+        seed=11,
+    )
+    ds_r0 = train_perceptual_net._make_memmap_dataset(split_r0)
+    loader_r0 = DataLoader(ds_r0, batch_size=2, shuffle=False, num_workers=0)
+    batches_r0 = list(loader_r0)
+    assert len(batches_r0) == 3
+
+    # Explicitly close Dataset/split, drop DataLoader & Dataset, and collect before Round 1
+    ds_r0.close()
+    split_r0.close()
+    del loader_r0, ds_r0, split_r0, batches_r0
+    gc.collect()
+
+    # Overwrite train_round/yuv.npy by building Round 1 (must not raise OSError [Errno 22])
+    split_r1 = build_or_load_train_round(
+        round_idx=1,
+        custom_dir=custom_dir,
+        cache_dir=cache_dir,
+        max_cache_gb=0.25,
+        target_round_patches=6,
+        min_synthetic_per_hdr=2,
+        seed=11,
+    )
+    try:
+        assert split_r1.round_idx == 1
+        assert len(split_r1) == 6
+        assert (cache_dir / "train_round" / "yuv.npy").is_file()
+    finally:
+        split_r1.close()
+
+    # Also verify full train_pytorch streaming loop across Round 0 -> Round 1 (epochs_per_round=1)
+    pt_path = tmp_path / "model.pt"
+    ckpt_path = tmp_path / "last_checkpoint.pt"
+    losses = train_perceptual_net.train_pytorch(
+        epochs=2,
+        epochs_per_round=1,
+        batch_size=2,
+        device="cpu",
+        save_pt=pt_path,
+        checkpoint_path=ckpt_path,
+        custom_dir=custom_dir,
+        cache_dir=cache_dir,
+        max_cache_gb=0.25,
+        target_val_patches=6,
+        target_round_patches=6,
+        seed=11,
+        augment=False,
+    )
+    assert len(losses) == 2
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    assert int(ckpt["round_idx"]) == 2

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
 import shutil
 import sys
 from dataclasses import dataclass
@@ -443,12 +444,18 @@ def _make_memmap_dataset(split: MemmapPatchSplit) -> Any:
 
     class MemmapPerceptualDataset(Dataset):
         def __init__(self, patch_split: MemmapPatchSplit) -> None:
-            self.split = patch_split
+            self.split: Optional[MemmapPatchSplit] = patch_split
 
         def __len__(self) -> int:
-            return len(self.split)
+            return len(self.split) if self.split is not None else 0
+
+        def close(self) -> None:
+            if self.split is not None:
+                self.split.close()
+                self.split = None
 
         def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            assert self.split is not None
             packed = self.split.yuv[idx]
             hdr_kind = int(self.split.hdr_kinds[idx])
             is_full = bool(self.split.is_full_range[idx])
@@ -629,6 +636,9 @@ def train_pytorch(
     ce_fn = nn.CrossEntropyLoss()
 
     streaming_mode = (samples is None and cache_dataset is None)
+    val_dataset: Optional[Any] = None
+    train_dataset: Optional[Any] = None
+    train_loader: Optional[Any] = None
     if streaming_mode:
         c_dir = custom_dir or DEFAULT_CUSTOM_DIR
         k_dir = cache_dir or DEFAULT_PATCH_CACHE_DIR
@@ -654,10 +664,12 @@ def train_pytorch(
                 stop_file.unlink(missing_ok=True)
             print("[STOP] Parada segura completada durante construcción de val_fixed.", flush=True)
             return []
-        val_loader = DataLoader(_make_memmap_dataset(val_split), batch_size=batch_size, shuffle=False, num_workers=0)
+        val_dataset = _make_memmap_dataset(val_split)
+        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=0)
     elif cache_dataset is not None:
         val_split = cache_dataset.val_split
-        val_loader = DataLoader(_make_memmap_dataset(val_split), batch_size=batch_size, shuffle=False, num_workers=0)
+        val_dataset = _make_memmap_dataset(val_split)
+        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=0)
     else:
         assert samples is not None
         x_np = np.concatenate([s.channels_4d for s in samples], axis=0).astype(np.float32)
@@ -719,6 +731,12 @@ def train_pytorch(
             # Load or rotate train_round in streaming mode
             if streaming_mode:
                 if active_train_split is None:
+                    if train_dataset is not None:
+                        train_dataset.close()
+                    del train_loader, train_dataset
+                    train_loader = None
+                    train_dataset = None
+                    gc.collect()
                     c_dir = custom_dir or DEFAULT_CUSTOM_DIR
                     k_dir = cache_dir or DEFAULT_PATCH_CACHE_DIR
                     active_train_split = build_or_load_train_round(
@@ -738,8 +756,9 @@ def train_pytorch(
                             stop_file.unlink(missing_ok=True)
                         print(f"[STOP] Parada segura completada durante extracción de Ronda {current_round}.", flush=True)
                         break
+                    train_dataset = _make_memmap_dataset(active_train_split)
                     train_loader = DataLoader(
-                        _make_memmap_dataset(active_train_split),
+                        train_dataset,
                         batch_size=batch_size,
                         shuffle=True,
                         num_workers=0,
@@ -748,8 +767,9 @@ def train_pytorch(
                     cache_gb_now = _dir_size_bytes(k_dir) / (1024.0 ** 3)
             elif cache_dataset is not None:
                 assert active_train_split is not None
+                train_dataset = _make_memmap_dataset(active_train_split)
                 train_loader = DataLoader(
-                    _make_memmap_dataset(active_train_split),
+                    train_dataset,
                     batch_size=batch_size,
                     shuffle=True,
                     num_workers=0,
@@ -850,19 +870,31 @@ def train_pytorch(
                 break
 
             if next_round != current_round:
+                if train_dataset is not None:
+                    train_dataset.close()
                 if active_train_split is not None:
                     active_train_split.close()
                     active_train_split = None
+                del train_loader, train_dataset
+                train_loader = None
+                train_dataset = None
+                gc.collect()
                 current_round = next_round
                 epochs_in_round = 0
                 if continuous_mode or current_epoch < target_end_epoch:
                     print(f"[ROUND {current_round}] Rotando caché de entrenamiento al siguiente bloque temporal...", flush=True)
     finally:
         if streaming_mode:
+            if train_dataset is not None:
+                train_dataset.close()
             if active_train_split is not None:
                 active_train_split.close()
+            if val_dataset is not None:
+                val_dataset.close()
             if val_split is not None:
                 val_split.close()
+            del train_loader, train_dataset
+            gc.collect()
 
     return epoch_losses
 

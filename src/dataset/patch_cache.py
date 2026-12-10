@@ -16,6 +16,7 @@ Provides:
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
@@ -100,20 +101,22 @@ class MemmapPatchSplit:
         self.oracle_mask: Optional[np.ndarray] = (
             np.load(oracle_mask_path, mmap_mode="r") if oracle_mask_path.is_file() else None
         )
+        self._num_patches: int = int(self.yuv.shape[0])
 
     def __len__(self) -> int:
-        return int(self.yuv.shape[0])
+        return self._num_patches
 
     def close(self) -> None:
-        """Close underlying mmap file descriptors (required on Windows before overwriting)."""
-        for arr in (
-            self.yuv,
-            self.target_delta_qp,
-            self.scene_indices,
-            self.hdr_kinds,
-            self.is_full_range,
-            self.oracle_mask,
+        """Close underlying mmap file descriptors and release array references (required on Windows)."""
+        for attr in (
+            "yuv",
+            "target_delta_qp",
+            "scene_indices",
+            "hdr_kinds",
+            "is_full_range",
+            "oracle_mask",
         ):
+            arr = getattr(self, attr, None)
             if arr is not None:
                 mm = getattr(arr, "_mmap", None)
                 if mm is not None:
@@ -121,6 +124,7 @@ class MemmapPatchSplit:
                         mm.close()
                     except Exception:
                         pass
+                setattr(self, attr, None)
 
 
 @dataclass(frozen=True)
@@ -808,8 +812,11 @@ class _MemmapSplitWriter:
             ]
             chunk = 512
             for fname, dtype, shape in specs:
+                target_path = self.split_dir / fname
+                tmp_path = self.split_dir / f".{fname}.tmp"
+                tmp_path.unlink(missing_ok=True)
                 src = np.load(self._staging / fname, mmap_mode="r")
-                dst = np.lib.format.open_memmap(self.split_dir / fname, mode="w+", dtype=dtype, shape=shape)
+                dst = np.lib.format.open_memmap(tmp_path, mode="w+", dtype=dtype, shape=shape)
                 try:
                     for off in range(0, n, chunk):
                         end = min(n, off + chunk)
@@ -823,6 +830,13 @@ class _MemmapSplitWriter:
                                 mm.close()
                             except Exception:
                                 pass
+                    del src, dst
+                    gc.collect()
+                try:
+                    os.replace(tmp_path, target_path)
+                except OSError:
+                    target_path.unlink(missing_ok=True)
+                    os.replace(tmp_path, target_path)
             return n
         finally:
             shutil.rmtree(self._staging, ignore_errors=True)
@@ -1225,6 +1239,10 @@ def build_or_load_fixed_val(
                 f"({existing.cache_bytes / (1024 ** 2):.1f} MiB)."
             )
             return existing
+        if existing is not None:
+            existing.close()
+            del existing
+            gc.collect()
 
     return _build_split_cache(
         split_name="val_fixed",
@@ -1275,6 +1293,10 @@ def build_or_load_train_round(
                 f"({(val_bytes + existing.cache_bytes) / (1024 ** 3):.2f} GB total)."
             )
             return existing
+        if existing is not None:
+            existing.close()
+            del existing
+            gc.collect()
 
     return _build_split_cache(
         split_name="train_round",
