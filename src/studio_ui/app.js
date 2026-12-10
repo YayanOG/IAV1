@@ -7,6 +7,10 @@
     recentVideos: [],
     history: [],
     activeBench: null,
+    modelsCatalog: null,
+    selectedModelPath: "",
+    selectedModelName: "Latest (En entrenamiento)",
+    lastPackagedNotes: "",
     pollTimer: null,
     lastJobStatus: "idle",
     zoom: 1,
@@ -63,24 +67,253 @@
     });
   }
 
-  // ---------- Model Status ----------
-  async function loadModelInfo() {
+  // ---------- Models & Releases ----------
+  async function copyTextToClipboard(text, okMsg = "Copiado al portapapeles") {
+    if (!text) return;
     try {
-      const info = await api("/api/model-info");
-      const badge = $("model-badge");
-      const text = $("model-badge-text");
-      badge.classList.remove("model-loading", "model-ready", "model-missing");
-      if (info.exists) {
-        badge.classList.add("model-ready");
-        text.textContent = info.status_label;
-        badge.title = `${info.filename} (${info.size_mb} MB) · Actualizado: ${info.updated_display}`;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
       } else {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        document.body.removeChild(ta);
+      }
+      showToast(okMsg, "success");
+    } catch {
+      showToast("No se pudo copiar al portapapeles.", "error");
+    }
+  }
+
+  function updateSelectedModelFromSelect() {
+    const sel = $("active-model-select");
+    if (!sel) return;
+    state.selectedModelPath = sel.value || "";
+    const opt = sel.options[sel.selectedIndex];
+    state.selectedModelName = opt ? opt.dataset.label || opt.textContent : "Latest (En entrenamiento)";
+    const exists = opt ? opt.dataset.exists === "true" : false;
+
+    const badge = $("model-badge");
+    badge.classList.remove("model-loading", "model-ready", "model-missing");
+    badge.classList.add(exists ? "model-ready" : "model-missing");
+    badge.title = opt ? opt.title || state.selectedModelName : "Modelo activo";
+    updateEncodeSummary();
+  }
+
+  async function loadModelsCatalog() {
+    try {
+      const data = await api("/api/models");
+      state.modelsCatalog = data;
+      const active = data.active_model || {};
+      const releases = data.releases || [];
+
+      const sel = $("active-model-select");
+      const prevVal = state.selectedModelPath || sel.value;
+      sel.innerHTML = "";
+
+      const latestOpt = document.createElement("option");
+      latestOpt.value = active.local_path || "";
+      latestOpt.textContent = active.local_exists
+        ? `Latest (En entrenamiento) · ${active.size_mb} MB`
+        : "Latest (ONNX no encontrado)";
+      latestOpt.dataset.label = `Latest (${active.filename || "iav1_perceptual_v02.onnx"})`;
+      latestOpt.dataset.exists = active.local_exists ? "true" : "false";
+      latestOpt.title = active.local_exists
+        ? `${active.filename} (${active.size_mb} MB) · Actualizado: ${active.updated_display || ""}`
+        : `No encontrado: ${active.local_path || ""}`;
+      sel.appendChild(latestOpt);
+
+      for (const rel of releases) {
+        if (!rel.local_exists) continue;
+        const opt = document.createElement("option");
+        opt.value = rel.local_path;
+        opt.textContent = `${rel.display_name} (${rel.size_mb} MB)`;
+        opt.dataset.label = rel.display_name;
+        opt.dataset.exists = "true";
+        opt.title = `${rel.filename} · SHA-256: ${(rel.sha256 || "").slice(0, 12)}`;
+        sel.appendChild(opt);
+      }
+
+      if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
+        sel.value = prevVal;
+      }
+      updateSelectedModelFromSelect();
+
+      const activeMeta = $("active-model-meta");
+      if (activeMeta) {
+        activeMeta.textContent = active.local_exists
+          ? `${active.filename} · ${active.size_mb} MB · ${active.updated_display || ""}`
+          : `No encontrado (${active.filename || "iav1_perceptual_v02.onnx"})`;
+      }
+
+      renderReleasesList(releases);
+    } catch {
+      const badge = $("model-badge");
+      if (badge) {
+        badge.classList.remove("model-loading", "model-ready");
         badge.classList.add("model-missing");
-        text.textContent = info.status_label;
-        badge.title = `No encontrado: ${info.path}`;
+      }
+    }
+  }
+
+  function renderReleasesList(releases) {
+    const container = $("models-releases-list");
+    if (!container) return;
+    if (!releases || !releases.length) {
+      container.innerHTML =
+        '<div class="empty-cell">Aún no hay versiones empaquetadas. Congela el modelo actual para crear tu primer Release.</div>';
+      return;
+    }
+
+    container.innerHTML = releases
+      .map((rel) => {
+        const m = rel.metrics || {};
+        const lossTxt = m.best_val_loss != null ? Number(m.best_val_loss).toFixed(4) : "N/A";
+        const epochTxt = m.epoch != null ? String(m.epoch) : "N/A";
+        const roundTxt = m.round_idx != null ? String(m.round_idx) : "N/A";
+        const shaShort = rel.sha256 ? `${rel.sha256.slice(0, 16)}…${rel.sha256.slice(-8)}` : "N/A";
+        const statusPill = rel.local_exists
+          ? '<span class="pill pill-10bit">ONNX Local</span>'
+          : '<span class="pill">Solo Manifiesto</span>';
+        const dt = (rel.created_at || "").replace("T", " ").replace("Z", " UTC");
+
+        return `
+          <article class="release-card" data-model-id="${escapeHtml(rel.id)}">
+            <div class="release-card-top">
+              <div class="release-title-group">
+                <strong>${escapeHtml(rel.display_name || rel.filename)}</strong>
+                ${statusPill}
+                ${rel.github_release_tag ? `<span class="pill">${escapeHtml(rel.github_release_tag)}</span>` : ""}
+              </div>
+              <small class="muted">${escapeHtml(dt)} · ${escapeHtml(rel.size_mb)} MB</small>
+            </div>
+            <div class="release-meta-row">
+              <span>Archivo: <code>${escapeHtml(rel.filename)}</code></span>
+              <span>Loss: <strong>${escapeHtml(lossTxt)}</strong></span>
+              <span>Epoch: <strong>${escapeHtml(epochTxt)}</strong></span>
+              <span>Ronda: <strong>${escapeHtml(roundTxt)}</strong></span>
+            </div>
+            <div class="release-sha" title="${escapeHtml(rel.sha256 || "")}">SHA-256: ${escapeHtml(shaShort)}</div>
+            ${rel.notes ? `<p class="release-notes-snippet">${escapeHtml(rel.notes)}</p>` : ""}
+            <div class="release-actions">
+              ${
+                rel.local_exists
+                  ? `<button class="btn-secondary" type="button" data-action="use" data-path="${escapeHtml(rel.local_path)}">Usar en Studio</button>`
+                  : ""
+              }
+              ${
+                rel.release_notes_md
+                  ? `<button class="btn-secondary" type="button" data-action="copy-notes" data-id="${escapeHtml(rel.id)}">Copiar Notas para GitHub</button>`
+                  : ""
+              }
+              ${
+                rel.local_exists && !rel.untracked
+                  ? `<button class="btn-secondary" type="button" data-action="publish-gh" data-id="${escapeHtml(rel.id)}">Publicar en GitHub (gh CLI)</button>`
+                  : ""
+              }
+              ${
+                rel.github_new_release_url
+                  ? `<a class="btn-secondary btn-link" href="${escapeHtml(rel.github_new_release_url)}" target="_blank" rel="noopener noreferrer">GitHub Releases ↗</a>`
+                  : ""
+              }
+            </div>
+          </article>
+        `;
+      })
+      .join("");
+  }
+
+  async function handlePackageModelSubmit(e) {
+    e.preventDefault();
+    const form = $("package-model-form");
+    const verInput = $("pkg-version");
+    const codeInput = $("pkg-codename");
+    const notesInput = $("pkg-notes");
+
+    verInput.setCustomValidity("");
+    codeInput.setCustomValidity("");
+    if (!verInput.checkValidity()) {
+      verInput.setCustomValidity("Usa formato tipo v0.2, v0.3 o v1.0.");
+      verInput.reportValidity();
+      verInput.focus();
+      return;
+    }
+    if (!codeInput.checkValidity()) {
+      codeInput.setCustomValidity("Indica un nombre clave como Prism, Lumen o Apex.");
+      codeInput.reportValidity();
+      codeInput.focus();
+      return;
+    }
+
+    const submitBtn = $("btn-package-model");
+    submitBtn.disabled = true;
+    submitBtn.textContent = "Empaquetando snapshot...";
+    try {
+      const res = await api("/api/models/package", "POST", {
+        version: verInput.value.trim(),
+        codename: codeInput.value.trim(),
+        notes: notesInput.value.trim(),
+      });
+      state.lastPackagedNotes = res.release_notes_md || "";
+      $("package-notes-preview").textContent = state.lastPackagedNotes;
+      $("link-latest-gh-release").href = res.model?.github_new_release_url || "#";
+      $("package-notes-box").classList.remove("hidden");
+      form.reset();
+      await loadModelsCatalog();
+      showToast(`Modelo empaquetado: ${res.model?.display_name || ""}`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Congelar Snapshot y Registrar en Manifiesto";
+    }
+  }
+
+  async function handlePublishGh(modelId, triggerBtn) {
+    const feedback = $("gh-publish-feedback");
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "Publicando...";
+    }
+    try {
+      const res = await api("/api/models/publish-gh", "POST", { model_id: modelId });
+      feedback.classList.remove("hidden", "warn", "ok");
+      if (res.published) {
+        feedback.classList.add("ok");
+        feedback.innerHTML = `
+          <div><strong>✓ ${escapeHtml(res.message)}</strong></div>
+          <div><a class="btn-secondary btn-link" href="${escapeHtml(res.release_url || res.github_new_release_url)}" target="_blank" rel="noopener noreferrer">Ver Release en GitHub ↗</a></div>
+        `;
+        showToast(res.message, "success");
+      } else {
+        feedback.classList.add("warn");
+        state.lastPackagedNotes = res.release_notes_md || "";
+        feedback.innerHTML = `
+          <div><strong>Aviso:</strong> ${escapeHtml(res.message)}</div>
+          <div class="release-notes-actions">
+            <button id="btn-feedback-copy-notes" class="btn-secondary" type="button">Copiar Notas Markdown</button>
+            <a class="btn-secondary btn-link" href="${escapeHtml(res.github_new_release_url)}" target="_blank" rel="noopener noreferrer">Crear Release manualmente en GitHub ↗</a>
+          </div>
+        `;
+        const copyBtn = $("btn-feedback-copy-notes");
+        if (copyBtn) {
+          copyBtn.addEventListener("click", () =>
+            copyTextToClipboard(state.lastPackagedNotes, "Notas de Release copiadas")
+          );
+        }
+        showToast("gh CLI no disponible: usa el enlace directo a GitHub", "info");
       }
     } catch (err) {
-      $("model-badge-text").textContent = "Error modelo IA";
+      showToast(err.message, "error");
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = "Publicar en GitHub (gh CLI)";
+      }
     }
   }
 
@@ -144,7 +377,10 @@
 
   function updateEncodeSummary() {
     const eng = selectedEngine();
-    const engLabel = eng === "svt_standard" ? "SVT-AV1 Estándar" : "IAV1 Neural (ONNX)";
+    const engLabel =
+      eng === "svt_standard"
+        ? "SVT-AV1 Estándar"
+        : `IAV1 Neural (${state.selectedModelName || "Latest"})`;
     const mode = $("encode-mode").value;
     const preset = $("encode-preset").value;
     const bitDepth = $("encode-archival12").checked ? "12-bit" : `${$("encode-bitdepth").value}-bit`;
@@ -251,6 +487,7 @@
       bit_depth: Number($("encode-bitdepth").value),
       archival_12bit: $("encode-archival12").checked,
       device: $("encode-device").value,
+      model_path: state.selectedModelPath || undefined,
       ...getRangePayload(),
     };
 
@@ -278,6 +515,8 @@
       mode: "vod",
       bit_depth: 10,
       device: $("encode-device").value || "auto",
+      model_path: state.selectedModelPath || undefined,
+      model_name: state.selectedModelName || undefined,
       ...getRangePayload(),
     };
 
@@ -391,7 +630,8 @@
     const s = record.summary;
 
     $("bench-results-section").classList.remove("hidden");
-    $("bench-results-title").textContent = `Resultado: ${record.clip_name} (Preset ${record.preset} · CRF ${(record.crfs || []).join(", ")})`;
+    const modelTag = record.model_name ? ` · ${record.model_name}` : "";
+    $("bench-results-title").textContent = `Resultado: ${record.clip_name}${modelTag} (Preset ${record.preset} · CRF ${(record.crfs || []).join(", ")})`;
 
     $("kpi-ss2-std").textContent = formatNum(s.std_ssimulacra2, 2);
     $("kpi-ss2-iav1").textContent = formatNum(s.iav1_ssimulacra2, 2);
@@ -466,7 +706,7 @@
       state.history = data.history || [];
       const tbody = $("bench-history-body");
       if (!state.history.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">Aún no hay benchmarks guardados.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">Aún no hay benchmarks guardados.</td></tr>';
         return;
       }
 
@@ -477,10 +717,12 @@
           const d = s.ssimulacra2_delta;
           const dClass = d == null ? "neutral" : d >= 0 ? "good" : "bad";
           const dText = d == null ? "N/A" : `${d > 0 ? "+" : ""}${Number(d).toFixed(2)}`;
+          const modelLabel = item.model_name || "Latest";
           return `
             <tr data-id="${escapeHtml(item.id)}">
               <td>${escapeHtml(dt)}</td>
               <td><strong>${escapeHtml(item.clip_name || "Clip")}</strong></td>
+              <td><span class="pill">${escapeHtml(modelLabel)}</span></td>
               <td>${escapeHtml(item.range_label || "Completo")} · CRF ${escapeHtml((item.crfs || []).join(","))}</td>
               <td>${formatNum(s.std_ssimulacra2, 2)} → <strong>${formatNum(s.iav1_ssimulacra2, 2)}</strong></td>
               <td><span class="delta-pill ${dClass}">${dText}</span></td>
@@ -740,6 +982,53 @@
       }
     });
 
+    $("active-model-select").addEventListener("change", updateSelectedModelFromSelect);
+    $("package-model-form").addEventListener("submit", handlePackageModelSubmit);
+    $("pkg-version").addEventListener("input", (e) => e.target.setCustomValidity(""));
+    $("pkg-codename").addEventListener("input", (e) => e.target.setCustomValidity(""));
+
+    $("btn-copy-latest-notes").addEventListener("click", () => {
+      copyTextToClipboard(state.lastPackagedNotes, "Notas Markdown copiadas para GitHub");
+    });
+
+    $("btn-refresh-models").addEventListener("click", async () => {
+      await loadModelsCatalog();
+      showToast("Catálogo de modelos actualizado", "info");
+    });
+
+    $("btn-open-releases-dir").addEventListener("click", async () => {
+      try {
+        await api("/api/models/open-releases-dir", "POST", {});
+        showToast("Carpeta models/releases/ abierta", "info");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    $("models-releases-list").addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-action]");
+      if (!btn) return;
+      const action = btn.dataset.action;
+      if (action === "use") {
+        const path = btn.dataset.path;
+        const sel = $("active-model-select");
+        if (path && sel) {
+          sel.value = path;
+          updateSelectedModelFromSelect();
+          showToast(`Modelo activo cambiado a ${state.selectedModelName}`, "success");
+        }
+      } else if (action === "copy-notes") {
+        const id = btn.dataset.id;
+        const rel = (state.modelsCatalog?.releases || []).find((r) => r.id === id);
+        if (rel && rel.release_notes_md) {
+          await copyTextToClipboard(rel.release_notes_md, `Notas de ${rel.display_name} copiadas`);
+        }
+      } else if (action === "publish-gh") {
+        const id = btn.dataset.id;
+        if (id) await handlePublishGh(id, btn);
+      }
+    });
+
     bindWipeInteractions();
   }
 
@@ -747,7 +1036,7 @@
   async function init() {
     bindEvents();
     updateEncodeSummary();
-    await Promise.all([loadModelInfo(), loadSamples(), loadBenchmarkHistory()]);
+    await Promise.all([loadModelsCatalog(), loadSamples(), loadBenchmarkHistory()]);
     await pollJobStatus();
     if (state.lastJobStatus === "running") {
       startPolling();

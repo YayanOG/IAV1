@@ -84,6 +84,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         enable_roi=not args.no_roi,
         use_psy_tuning=not args.no_psy,
         analyzer_mode=args.analyzer,
+        model_path=args.model_path,
     )
     print(f"IAV1 Encode Complete ({res.mode} | {res.encoder_backend})")
     print("-" * 64)
@@ -145,6 +146,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         output_dir=Path(args.output_dir),
         bit_depth=args.bit_depth,
         device=args.device,
+        model_path=args.model_path,
         save_videos_dir=Path(args.save_videos_dir) if args.save_videos_dir else None,
     )
     rep = out["report"]
@@ -201,6 +203,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Perceptual analyzer engine (auto uses neural weights in models/ if present).",
     )
+    p_enc.add_argument(
+        "--model-path",
+        default=None,
+        help="Optional path to a specific ONNX perceptual model (default: models/iav1_perceptual_v02.onnx).",
+    )
     p_enc.add_argument("--no-roi", action="store_true", help="Disable perceptual Delta-QP ROI map.")
     p_enc.add_argument("--no-psy", action="store_true", help="Disable SVT-AV1-PSY tuning parameters.")
     p_enc.set_defaults(func=_cmd_encode)
@@ -243,6 +250,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--mode", choices=["vod", "live"], default="vod", help="Profile mode.")
     p_bm.add_argument("--bit-depth", type=int, choices=[8, 10], default=10, help="Bit depth.")
     p_bm.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto", help="Analyzer backend.")
+    p_bm.add_argument(
+        "--model-path",
+        default=None,
+        help="Optional path to a specific ONNX perceptual model (default: models/iav1_perceptual_v02.onnx).",
+    )
     p_bm.add_argument("--output-dir", default=str(DEFAULT_RESULTS_DIR), help="Report output directory.")
     p_bm.add_argument(
         "--save-videos-dir",

@@ -43,9 +43,12 @@
       </div>
 
       <div class="toolbar-right">
-        <div id="model-badge" class="model-pill model-loading" title="Verificando modelo ONNX...">
+        <div id="model-badge" class="model-selector-wrap model-loading" title="Modelo neuronal activo">
           <span class="status-dot" aria-hidden="true"></span>
-          <span id="model-badge-text">Verificando IA...</span>
+          <label class="model-select-label" for="active-model-select">Modelo:</label>
+          <select id="active-model-select" class="model-select" aria-label="Modelo activo de IAV1">
+            <option value="">Cargando modelos...</option>
+          </select>
         </div>
       </div>
     </header>
@@ -84,6 +87,9 @@
       </button>
       <button class="tab-btn" role="tab" aria-selected="false" data-tab="compare" id="tab-btn-compare" type="button">
         Comparador Visual A/B
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="models" id="tab-btn-models" type="button">
+        Modelos y Releases
       </button>
     </nav>
 
@@ -322,6 +328,7 @@
                 <tr>
                   <th>Fecha</th>
                   <th>Clip</th>
+                  <th>Modelo IA</th>
                   <th>Rango / CRF</th>
                   <th>SSIMULACRA2 (Std → IAV1)</th>
                   <th>Ganancia</th>
@@ -330,7 +337,7 @@
                 </tr>
               </thead>
               <tbody id="bench-history-body">
-                <tr><td colspan="7" class="empty-cell">Aún no hay benchmarks guardados.</td></tr>
+                <tr><td colspan="8" class="empty-cell">Aún no hay benchmarks guardados.</td></tr>
               </tbody>
             </table>
           </div>
@@ -400,6 +407,111 @@
             </div>
             <span id="label-a-tag" class="frame-tag tag-left">A</span>
             <span id="label-b-tag" class="frame-tag tag-right">B</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: MODELOS Y RELEASES -->
+      <section id="panel-models" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-models">
+        <div class="models-grid">
+          <!-- Formulario Empaquetar Modelo Actual -->
+          <div class="card">
+            <div class="card-header-row">
+              <h2 id="package-form-heading" class="card-title">Empaquetar Modelo Actual</h2>
+              <button id="btn-open-releases-dir" class="btn-secondary" type="button">
+                Abrir carpeta de Releases
+              </button>
+            </div>
+
+            <div id="active-model-summary" class="active-model-box">
+              <span>Modelo base en entrenamiento:</span>
+              <strong id="active-model-meta">Cargando...</strong>
+            </div>
+
+            <form id="package-model-form" action="/api/models/package" method="POST" aria-labelledby="package-form-heading" novalidate>
+              <div class="form-row-two">
+                <div class="field-group">
+                  <label class="field-label" for="pkg-version">Versión <span aria-hidden="true">*</span></label>
+                  <input
+                    id="pkg-version"
+                    name="version"
+                    type="text"
+                    class="input-control"
+                    placeholder="v0.2"
+                    required
+                    pattern="v?\d+(\.\d+){1,3}(-[A-Za-z0-9._-]+)?"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    enterkeyhint="next"
+                    aria-describedby="pkg-version-help"
+                  >
+                  <small id="pkg-version-help" class="field-help">Formato semántico: v0.2, v0.3, v1.0</small>
+                </div>
+
+                <div class="field-group">
+                  <label class="field-label" for="pkg-codename">Nombre Clave (Codename) <span aria-hidden="true">*</span></label>
+                  <input
+                    id="pkg-codename"
+                    name="codename"
+                    type="text"
+                    class="input-control"
+                    placeholder="Prism"
+                    required
+                    maxlength="40"
+                    enterkeyhint="next"
+                    aria-describedby="pkg-codename-help"
+                  >
+                  <small id="pkg-codename-help" class="field-help">Ejemplos: Prism, Lumen, Apex, Nova</small>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="pkg-notes">Notas de Cambios (Release Notes)</label>
+                <textarea
+                  id="pkg-notes"
+                  name="notes"
+                  class="input-control textarea-control"
+                  rows="3"
+                  placeholder="Describe mejoras perceptuales, datasets añadidos o resultados de SSIMULACRA2..."
+                ></textarea>
+              </div>
+
+              <div class="form-actions-row">
+                <button id="btn-package-model" class="btn-primary-inline" type="submit">
+                  Congelar Snapshot y Registrar en Manifiesto
+                </button>
+              </div>
+            </form>
+
+            <div id="package-notes-box" class="release-notes-box hidden" aria-live="polite">
+              <div class="release-notes-header">
+                <strong>Notas Markdown listas para GitHub Releases</strong>
+                <div class="release-notes-actions">
+                  <button id="btn-copy-latest-notes" class="btn-secondary" type="button">
+                    Copiar Notas para GitHub
+                  </button>
+                  <a id="link-latest-gh-release" class="btn-secondary btn-link" href="#" target="_blank" rel="noopener noreferrer">
+                    Crear Release en GitHub ↗
+                  </a>
+                </div>
+              </div>
+              <pre id="package-notes-preview" class="log-pre"></pre>
+            </div>
+          </div>
+
+          <!-- Lista de Versiones Guardadas -->
+          <div class="card">
+            <div class="card-header-row">
+              <h2 class="card-title">Versiones Guardadas (models_manifest.json)</h2>
+              <button id="btn-refresh-models" class="btn-secondary" type="button">Actualizar</button>
+            </div>
+
+            <div id="gh-publish-feedback" class="publish-feedback hidden" role="status" aria-live="polite"></div>
+
+            <div id="models-releases-list" class="releases-list">
+              <div class="empty-cell">Aún no hay versiones empaquetadas. Congela el modelo actual para crear tu primer Release.</div>
+            </div>
           </div>
         </div>
       </section>

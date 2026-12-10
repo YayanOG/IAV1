@@ -25,10 +25,11 @@ tmp/
 benchmark_results/
 synthetic_samples/
 
-# Trained neural model weights & checkpoints (keep models/.gitkeep)
+# Trained neural model weights & checkpoints (keep models/.gitkeep and models_manifest.json)
 models/*.pt
 models/*.onnx
 models/*.npz
+models/releases/*.onnx
 models/checkpoints/
 
 # Python caches & build artifacts

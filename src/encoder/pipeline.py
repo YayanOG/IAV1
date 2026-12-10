@@ -136,6 +136,7 @@ def encode_video(
     use_psy_tuning: bool = True,
     analyzer_mode: str = "auto",
     analyzer: Optional[BasePerceptualAnalyzer] = None,
+    model_path: Optional[Path | str] = None,
     bin_dir: Optional[Path] = None,
 ) -> EncodeResult:
     """Execute the complete IAV1 encoding pipeline from inspection to muxed AV1 output."""
@@ -245,17 +246,22 @@ def encode_video(
 
         if enable_roi and capabilities.supports("--roi-map-file"):
             selected_mode = (analyzer_mode or profile.analyzer.analyzer_mode or "auto").lower()
+            has_explicit_model = model_path is not None and Path(model_path).is_file()
             if analyzer is not None:
                 active_analyzer = analyzer
             elif selected_mode == "neural":
                 active_analyzer = NeuralPerceptualAnalyzer(
                     config=profile.analyzer,
                     device=device,
+                    model_path=model_path,
                 )
-            elif selected_mode == "auto" and any(p.is_file() for p in DEFAULT_MODEL_CANDIDATES):
+            elif selected_mode == "auto" and (
+                has_explicit_model or any(p.is_file() for p in DEFAULT_MODEL_CANDIDATES)
+            ):
                 active_analyzer = NeuralPerceptualAnalyzer(
                     config=profile.analyzer,
                     device=device,
+                    model_path=model_path,
                 )
             else:
                 active_analyzer = HybridPerceptualAnalyzer(

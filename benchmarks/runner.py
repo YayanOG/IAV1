@@ -50,6 +50,7 @@ class BenchmarkReport:
     bd_rate_ssimulacra2_pct: Optional[float] = None
     bd_rate_psnr_pct: Optional[float] = None
     bd_rate_ssim_pct: Optional[float] = None
+    model_path: Optional[str] = None
     notes: List[str] = field(default_factory=list)
 
 
@@ -77,6 +78,10 @@ def render_markdown_report(report: BenchmarkReport) -> str:
         "",
         f"- **Timestamp (UTC):** {report.timestamp_utc}",
         f"- **Mode:** `{report.mode}` | **Preset:** `{report.preset}`",
+    ]
+    if report.model_path:
+        lines.append(f"- **Model:** `{report.model_path}`")
+    lines.extend([
         "",
         "## BD-Rate Summary (PCHIP Cubic — Negative = Bitrate Savings by IAV1)",
         "",
@@ -91,7 +96,7 @@ def render_markdown_report(report: BenchmarkReport) -> str:
         "",
         "| Variant | CRF | Size (MB) | Bitrate (kbps) | FPS | Time (s) | VMAF NEG | SSIMULACRA2 | PSNR | SSIM |",
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-    ]
+    ])
     for pt in [*report.standard_points, *report.iav1_points]:
         lines.append(
             f"| {pt.variant} | {pt.crf} | {pt.size_mb:.3f} | {pt.bitrate_kbps:.1f} | "
@@ -116,6 +121,7 @@ def run_benchmark(
     output_dir: Path = DEFAULT_RESULTS_DIR,
     bit_depth: int = 10,
     device: str = "auto",
+    model_path: Optional[Path | str] = None,
     bin_dir: Optional[Path] = None,
     save_videos_dir: Optional[Path] = None,
 ) -> Dict[str, object]:
@@ -129,6 +135,7 @@ def run_benchmark(
         mode=mode,
         preset=preset,
         timestamp_utc=ts,
+        model_path=str(model_path) if model_path is not None else None,
     )
 
     if save_videos_dir is not None:
@@ -180,6 +187,7 @@ def run_benchmark(
                 device=device,
                 enable_roi=True,
                 use_psy_tuning=True,
+                model_path=model_path,
                 bin_dir=bin_dir,
             )
             iav1_q = evaluate_quality(iav1_out, in_path, bin_dir=bin_dir)

@@ -31,6 +31,15 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src import __version__ as IAV1_VERSION
 from src.color_hdr.inspector import ColorInfo, HDRFormat, inspect_media
+from src.models_registry import (
+    DEFAULT_CHECKPOINT_PATH,
+    DEFAULT_MANIFEST_PATH,
+    DEFAULT_RELEASES_DIR,
+    list_models_catalog,
+    package_current_model,
+    publish_model_to_github,
+    resolve_model_label,
+)
 
 UI_DIR = PROJECT_ROOT / "src" / "studio_ui"
 DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "iav1_perceptual_v02.onnx"
@@ -283,6 +292,10 @@ def build_encode_command(
     else:
         cmd.extend(["--analyzer", "auto"])
 
+    model_path = str(params.get("model_path") or "").strip()
+    if model_path and engine != "svt_standard":
+        cmd.extend(["--model-path", model_path])
+
     return cmd
 
 
@@ -345,6 +358,10 @@ def build_benchmark_command(
     save_videos_dir = params.get("save_videos_dir")
     if save_videos_dir:
         cmd.extend(["--save-videos-dir", str(save_videos_dir)])
+
+    model_path = str(params.get("model_path") or "").strip()
+    if model_path:
+        cmd.extend(["--model-path", model_path])
 
     return cmd
 
@@ -801,6 +818,19 @@ def pick_native_folder(
             root.destroy()
 
 
+def open_folder_in_explorer(folder: Path) -> str:
+    """Create folder if needed and open it in the native OS file explorer."""
+    target = Path(folder)
+    target.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "win32":
+        os.startfile(str(target.resolve()))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(target.resolve())])
+    else:
+        subprocess.Popen(["xdg-open", str(target.resolve())])
+    return str(target.resolve())
+
+
 # ---------------------------------------------------------------------------
 # Subprocess Job Manager (real .venv\Scripts\iav1.exe execution)
 # ---------------------------------------------------------------------------
@@ -817,6 +847,9 @@ class StudioJobManager:
         clips_dir: Path = DEFAULT_CLIPS_DIR,
         bench_videos_dir: Path = DEFAULT_BENCH_VIDEOS_DIR,
         bench_results_dir: Path = DEFAULT_BENCH_RESULTS_DIR,
+        active_model_path: Path = DEFAULT_MODEL_PATH,
+        releases_dir: Path = DEFAULT_RELEASES_DIR,
+        manifest_path: Path = DEFAULT_MANIFEST_PATH,
     ) -> None:
         self.history_store = history_store
         self.iav1_exe = Path(iav1_exe)
@@ -824,6 +857,9 @@ class StudioJobManager:
         self.clips_dir = Path(clips_dir)
         self.bench_videos_dir = Path(bench_videos_dir)
         self.bench_results_dir = Path(bench_results_dir)
+        self.active_model_path = Path(active_model_path)
+        self.releases_dir = Path(releases_dir)
+        self.manifest_path = Path(manifest_path)
 
         self._lock = threading.Lock()
         self._active_proc: Optional[subprocess.Popen[str]] = None
@@ -1129,6 +1165,17 @@ class StudioJobManager:
                 original_video_path=compare_orig,
             )
             parsed["elapsed_total_sec"] = elapsed
+            req_model_path = str(payload.get("model_path") or "").strip() or None
+            parsed["model_path"] = req_model_path or str(self.active_model_path)
+            parsed["model_name"] = (
+                str(payload.get("model_name") or "").strip()
+                or resolve_model_label(
+                    req_model_path,
+                    active_model_path=self.active_model_path,
+                    releases_dir=self.releases_dir,
+                    manifest_path=self.manifest_path,
+                )
+            )
             if payload.get("range_mode") == "seconds":
                 parsed["range_label"] = f"{payload.get('range_start', 0)}s–{payload.get('range_end', 15)}s"
             else:
@@ -1181,6 +1228,9 @@ class StudioServer(ThreadingHTTPServer):
         *,
         ui_dir: Path = UI_DIR,
         model_path: Path = DEFAULT_MODEL_PATH,
+        releases_dir: Path = DEFAULT_RELEASES_DIR,
+        manifest_path: Path = DEFAULT_MANIFEST_PATH,
+        checkpoint_path: Optional[Path] = DEFAULT_CHECKPOINT_PATH,
         history_path: Path = DEFAULT_HISTORY_PATH,
         frames_dir: Path = DEFAULT_FRAMES_DIR,
         clips_dir: Path = DEFAULT_CLIPS_DIR,
@@ -1194,6 +1244,9 @@ class StudioServer(ThreadingHTTPServer):
     ) -> None:
         self.ui_dir = Path(ui_dir)
         self.model_path = Path(model_path)
+        self.releases_dir = Path(releases_dir)
+        self.manifest_path = Path(manifest_path)
+        self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self.frames_dir = Path(frames_dir)
         self.custom_samples_dir = Path(custom_samples_dir)
         self.synthetic_samples_dir = Path(synthetic_samples_dir)
@@ -1207,6 +1260,9 @@ class StudioServer(ThreadingHTTPServer):
             clips_dir=clips_dir,
             bench_videos_dir=bench_videos_dir,
             bench_results_dir=bench_results_dir,
+            active_model_path=self.model_path,
+            releases_dir=self.releases_dir,
+            manifest_path=self.manifest_path,
         )
         super().__init__(server_address, StudioRequestHandler)
 
@@ -1279,6 +1335,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/model-info":
             self._send_json(get_model_info(self.server.model_path))
+            return
+
+        if path == "/api/models":
+            self._send_json(
+                list_models_catalog(
+                    active_model_path=self.server.model_path,
+                    releases_dir=self.server.releases_dir,
+                    manifest_path=self.server.manifest_path,
+                )
+            )
             return
 
         if path == "/api/samples":
@@ -1372,6 +1438,38 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 entry_id = str(body.get("id") or "")
                 deleted = self.server.history_store.delete(entry_id)
                 self._send_json({"deleted": deleted})
+                return
+
+            if path == "/api/models/package":
+                res = package_current_model(
+                    version=str(body.get("version") or ""),
+                    codename=str(body.get("codename") or ""),
+                    notes=str(body.get("notes") or ""),
+                    source_model_path=self.server.model_path,
+                    releases_dir=self.server.releases_dir,
+                    manifest_path=self.server.manifest_path,
+                    checkpoint_path=self.server.checkpoint_path,
+                    metrics_override=body.get("metrics") if isinstance(body.get("metrics"), dict) else None,
+                )
+                self._send_json(res, status=HTTPStatus.CREATED)
+                return
+
+            if path == "/api/models/publish-gh":
+                model_id = str(body.get("model_id") or body.get("id") or "").strip()
+                if not model_id:
+                    self._send_json({"error": "Se requiere 'model_id'."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                res = publish_model_to_github(
+                    model_id=model_id,
+                    releases_dir=self.server.releases_dir,
+                    manifest_path=self.server.manifest_path,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/models/open-releases-dir":
+                opened = open_folder_in_explorer(self.server.releases_dir)
+                self._send_json({"opened": opened})
                 return
 
             self._send_json({"error": f"Ruta no encontrada: {path}"}, status=HTTPStatus.NOT_FOUND)
