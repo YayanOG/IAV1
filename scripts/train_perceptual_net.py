@@ -21,10 +21,12 @@ Features:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import copy
 import gc
 import shutil
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -39,6 +41,7 @@ from src.dataset.auto_dataset import (
 )
 from src.dataset.patch_cache import (
     DEFAULT_PATCH_CACHE_DIR,
+    PATCH_SIZE,
     PROJECT_ROOT,
     MemmapPatchSplit,
     PatchCacheDataset,
@@ -46,9 +49,11 @@ from src.dataset.patch_cache import (
     build_or_load_fixed_val,
     build_or_load_train_round,
     color_info_from_meta,
+    get_train_round_slot_name,
     unpack_yuv420p10_patch,
 )
 from src.gpu_analyzer.analyzer import HybridPerceptualAnalyzer
+from src.gpu_analyzer.hdr_norm import build_perceptual_input_channels_batch_torch
 from src.gpu_analyzer.neural_model import (
     DEFAULT_MODELS_DIR,
     SCENE_LABELS,
@@ -437,14 +442,19 @@ def _make_amp_objects(use_cuda: bool) -> Tuple[Any, Any]:
     return scaler, autocast_fn
 
 
-def _make_memmap_dataset(split: MemmapPatchSplit) -> Any:
-    """Build a memory-mapped PyTorch ``Dataset`` with 100% ONNX inference input parity."""
+def _make_memmap_dataset(split: MemmapPatchSplit, raw_gpu_mode: bool = True) -> Any:
+    """Build a memory-mapped PyTorch ``Dataset`` with 100% ONNX inference input parity.
+
+    When ``raw_gpu_mode=True`` (default), returns compact 10-bit ``int16`` luma + metadata
+    with zero CPU math so the 4-channel perceptual tensor is built vectorized on GPU per batch.
+    """
     import torch  # type: ignore[import-not-found]
     from torch.utils.data import Dataset  # type: ignore[import-not-found]
 
     class MemmapPerceptualDataset(Dataset):
-        def __init__(self, patch_split: MemmapPatchSplit) -> None:
+        def __init__(self, patch_split: MemmapPatchSplit, use_raw: bool) -> None:
             self.split: Optional[MemmapPatchSplit] = patch_split
+            self.use_raw = bool(use_raw)
 
         def __len__(self) -> int:
             return len(self.split) if self.split is not None else 0
@@ -454,21 +464,155 @@ def _make_memmap_dataset(split: MemmapPatchSplit) -> Any:
                 self.split.close()
                 self.split = None
 
-        def __getitem__(self, idx: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        def __getitem__(self, idx: int) -> Tuple[Any, ...]:
             assert self.split is not None
             packed = self.split.yuv[idx]
             hdr_kind = int(self.split.hdr_kinds[idx])
             is_full = bool(self.split.is_full_range[idx])
-            ch = build_training_input_from_yuv_patch(packed, hdr_kind, is_full_range=is_full)
             qp = np.array(self.split.target_delta_qp[idx], dtype=np.float32, copy=True)[None, :, :]
             sc = int(self.split.scene_indices[idx])
+            if self.use_raw:
+                # 10-bit values (0..1023) fit losslessly in int16 (half PCIe bandwidth vs float32)
+                y_i16 = np.array(packed[:PATCH_SIZE, :], dtype=np.int16, copy=True)
+                return (
+                    torch.from_numpy(y_i16),
+                    torch.tensor(hdr_kind, dtype=torch.int8),
+                    torch.tensor(1 if is_full else 0, dtype=torch.uint8),
+                    torch.from_numpy(qp),
+                    torch.tensor(sc, dtype=torch.long),
+                )
+            ch = build_training_input_from_yuv_patch(packed, hdr_kind, is_full_range=is_full)
             return (
                 torch.from_numpy(ch),
                 torch.from_numpy(qp),
                 torch.tensor(sc, dtype=torch.long),
             )
 
-    return MemmapPerceptualDataset(split)
+    return MemmapPerceptualDataset(split, raw_gpu_mode)
+
+
+def _unpack_batch_to_device(
+    batch: Tuple[Any, ...],
+    dev: "torch.device",
+) -> Tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+    """Transfer a mini-batch to ``dev`` and build 4-channel perceptual tensor on GPU if raw."""
+    import torch  # type: ignore[import-not-found]
+
+    if len(batch) == 5:
+        y_raw, hdr_k, is_full, yb_qp, yb_sc = batch
+        y_raw = y_raw.to(dev, non_blocking=True)
+        hdr_k = hdr_k.to(dev, non_blocking=True)
+        is_full = is_full.to(dev, non_blocking=True)
+        xb = build_perceptual_input_channels_batch_torch(y_raw, hdr_k, is_full)
+        yb_qp = yb_qp.to(dev, dtype=torch.float32, non_blocking=True)
+        yb_sc = yb_sc.to(dev, non_blocking=True)
+        return xb, yb_qp, yb_sc
+
+    xb, yb_qp, yb_sc = batch
+    xb = xb.to(dev, dtype=torch.float32, non_blocking=True)
+    yb_qp = yb_qp.to(dev, dtype=torch.float32, non_blocking=True)
+    yb_sc = yb_sc.to(dev, non_blocking=True)
+    return xb, yb_qp, yb_sc
+
+
+class _RoundPrefetcher:
+    """Asynchronous double-buffer background builder for Round N+1 while GPU trains Round N."""
+
+    def __init__(self) -> None:
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="iav1-prefetch"
+        )
+        self._cancel_event = threading.Event()
+        self._future: Optional[concurrent.futures.Future[MemmapPatchSplit]] = None
+        self._round_idx: Optional[int] = None
+        self._slot_name: Optional[str] = None
+
+    @property
+    def active_round(self) -> Optional[int]:
+        return self._round_idx if self._future is not None else None
+
+    def start(
+        self,
+        round_idx: int,
+        custom_dir: Path,
+        cache_dir: Path,
+        max_cache_gb: float,
+        target_round_patches: int,
+        seed: int,
+        stop_file: Optional[Path],
+        budget_fraction: float = 0.5,
+    ) -> None:
+        if self._future is not None and self._round_idx == int(round_idx):
+            return
+        self.cancel_pending()
+        self._cancel_event.clear()
+        slot_name = get_train_round_slot_name(round_idx)
+        self._round_idx = int(round_idx)
+        self._slot_name = slot_name
+        print(
+            f"[PREFETCH] Construyendo Ronda {round_idx} en segundo plano ({slot_name}) "
+            f"mientras la GPU entrena...",
+            flush=True,
+        )
+
+        def _worker() -> MemmapPatchSplit:
+            return build_or_load_train_round(
+                round_idx=int(round_idx),
+                custom_dir=custom_dir,
+                cache_dir=cache_dir,
+                max_cache_gb=max_cache_gb,
+                force_rebuild=False,
+                target_round_patches=target_round_patches,
+                seed=seed,
+                stop_file=stop_file,
+                slot_name=slot_name,
+                budget_fraction=budget_fraction,
+                cancel_event=self._cancel_event,
+            )
+
+        self._future = self._pool.submit(_worker)
+
+    def take(self, round_idx: int) -> Optional[MemmapPatchSplit]:
+        if self._future is None or self._round_idx != int(round_idx):
+            return None
+        fut = self._future
+        slot = self._slot_name or get_train_round_slot_name(round_idx)
+        already_done = fut.done()
+        self._future = None
+        self._round_idx = None
+        self._slot_name = None
+        split = fut.result()
+        if not split.stopped_early:
+            if already_done:
+                print(
+                    f"[PREFETCH] Ronda {round_idx} lista ({slot}); cambio inmediato sin espera de GPU.",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[PREFETCH] Ronda {round_idx} completada ({slot}); reanudando GPU.",
+                    flush=True,
+                )
+        return split
+
+    def cancel_pending(self) -> None:
+        self._cancel_event.set()
+        if self._future is not None:
+            fut = self._future
+            self._future = None
+            self._round_idx = None
+            self._slot_name = None
+            fut.cancel()
+            try:
+                split = fut.result(timeout=60.0)
+                if split is not None:
+                    split.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self.cancel_pending()
+        self._pool.shutdown(wait=True, cancel_futures=True)
 
 
 def _evaluate_loader_ema(
@@ -489,10 +633,8 @@ def _evaluate_loader_ema(
     n_batches = 0
 
     with torch.no_grad():
-        for xb, yb_qp, yb_sc in val_loader:
-            xb = xb.to(dev, dtype=torch.float32, non_blocking=True)
-            yb_qp = yb_qp.to(dev, dtype=torch.float32, non_blocking=True)
-            yb_sc = yb_sc.to(dev, non_blocking=True)
+        for batch in val_loader:
+            xb, yb_qp, yb_sc = _unpack_batch_to_device(batch, dev)
             with autocast_fn():
                 pred_qp, pred_sc = ema_model(xb)
                 loss = _compute_oracle_perceptual_loss(xb, pred_qp, yb_qp, pred_sc, yb_sc, ce_fn)
@@ -593,7 +735,7 @@ def _init_training_state(
 def train_pytorch(
     samples: Optional[List[PerceptualTrainingSample]] = None,
     epochs: int = 5,
-    batch_size: int = 32,
+    batch_size: int = 64,
     lr: float = 1e-3,
     device: str = "auto",
     save_pt: Path = DEFAULT_MODELS_DIR / "iav1_perceptual_v02.pt",
@@ -613,7 +755,7 @@ def train_pytorch(
     target_val_patches: int = 1200,
     target_round_patches: int = 6000,
 ) -> List[float]:
-    """Train ``IAV1PerceptualNet`` with EMA, AMP, grad clipping, and multi-round streaming."""
+    """Train ``IAV1PerceptualNet`` with EMA, AMP, grad clipping, and double-buffered multi-round streaming."""
     import torch  # type: ignore[import-not-found]
     import torch.nn as nn  # type: ignore[import-not-found]
     from torch.utils.data import DataLoader, TensorDataset  # type: ignore[import-not-found]
@@ -621,6 +763,7 @@ def train_pytorch(
     use_cuda = (device in {"auto", "cuda"}) and torch.cuda.is_available()
     dev = torch.device("cuda" if use_cuda else "cpu")
     if use_cuda:
+        torch.backends.cudnn.benchmark = True
         torch.cuda.reset_peak_memory_stats(dev)
 
     net, ema_model, optimizer, scheduler, scaler, current_round, start_epoch, best_val_loss = _init_training_state(
@@ -639,14 +782,18 @@ def train_pytorch(
     val_dataset: Optional[Any] = None
     train_dataset: Optional[Any] = None
     train_loader: Optional[Any] = None
+    prefetcher: Optional[_RoundPrefetcher] = _RoundPrefetcher() if streaming_mode else None
     if streaming_mode:
         c_dir = custom_dir or DEFAULT_CUSTOM_DIR
         k_dir = cache_dir or DEFAULT_PATCH_CACHE_DIR
         if reset:
-            # Clear rotating train_round state cleanly when starting from scratch
-            shutil.rmtree(k_dir / "train_round", ignore_errors=True)
+            # Clear rotating train_round state (legacy + double-buffer slots) when starting from scratch
+            for slot in ("train_round", "train_round_a", "train_round_b"):
+                shutil.rmtree(k_dir / slot, ignore_errors=True)
         if stop_file is not None and stop_file.exists():
             stop_file.unlink(missing_ok=True)
+            if prefetcher is not None:
+                prefetcher.close()
             print("[STOP] Parada segura solicitada antes de construir validación fija.", flush=True)
             return []
         val_split = build_or_load_fixed_val(
@@ -660,16 +807,38 @@ def train_pytorch(
         )
         if val_split.stopped_early:
             val_split.close()
+            if prefetcher is not None:
+                prefetcher.close()
             if stop_file is not None:
                 stop_file.unlink(missing_ok=True)
             print("[STOP] Parada segura completada durante construcción de val_fixed.", flush=True)
             return []
-        val_dataset = _make_memmap_dataset(val_split)
-        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=0)
+        val_dataset = _make_memmap_dataset(val_split, raw_gpu_mode=True)
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+            pin_memory=use_cuda,
+        )
     elif cache_dataset is not None:
         val_split = cache_dataset.val_split
-        val_dataset = _make_memmap_dataset(val_split)
-        val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False, num_workers=0)
+        val_dataset = _make_memmap_dataset(val_split, raw_gpu_mode=True)
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=0,
+            pin_memory=use_cuda,
+        )
+        train_dataset = _make_memmap_dataset(cache_dataset.train_split, raw_gpu_mode=True)
+        train_loader = DataLoader(
+            train_dataset,
+            batch_size=batch_size,
+            shuffle=True,
+            num_workers=0,
+            pin_memory=use_cuda,
+        )
     else:
         assert samples is not None
         x_np = np.concatenate([s.channels_4d for s in samples], axis=0).astype(np.float32)
@@ -694,6 +863,7 @@ def train_pytorch(
             batch_size=batch_size,
             shuffle=True,
             num_workers=0,
+            pin_memory=use_cuda,
         )
         val_loader = DataLoader(
             TensorDataset(
@@ -704,6 +874,7 @@ def train_pytorch(
             batch_size=batch_size,
             shuffle=False,
             num_workers=0,
+            pin_memory=use_cuda,
         )
         val_split = None  # type: ignore[assignment]
 
@@ -714,10 +885,15 @@ def train_pytorch(
     current_epoch = start_epoch
     active_train_split: Optional[MemmapPatchSplit] = cache_dataset.train_split if cache_dataset is not None else None
     epochs_in_round = 0
+    epr = max(1, int(epochs_per_round))
+    will_rotate_rounds = bool(continuous_mode or epochs > epr)
+    round_budget_fraction = 0.5 if will_rotate_rounds else 1.0
 
     try:
         while continuous_mode or current_epoch < target_end_epoch:
             if stop_file is not None and stop_file.exists():
+                if prefetcher is not None:
+                    prefetcher.cancel_pending()
                 _save_checkpoint_atomic(
                     checkpoint_path, net, ema_model, optimizer, scheduler, scaler,
                     current_round, current_epoch, best_val_loss, save_pt=save_pt,
@@ -728,8 +904,10 @@ def train_pytorch(
                 print(f"[STOP] Graceful stop requested before epoch {current_epoch + 1}. Checkpoint saved.", flush=True)
                 break
 
-            # Load or rotate train_round in streaming mode
+            # Load or swap double-buffered train_round in streaming mode
             if streaming_mode:
+                c_dir = custom_dir or DEFAULT_CUSTOM_DIR
+                k_dir = cache_dir or DEFAULT_PATCH_CACHE_DIR
                 if active_train_split is None:
                     if train_dataset is not None:
                         train_dataset.close()
@@ -737,43 +915,62 @@ def train_pytorch(
                     train_loader = None
                     train_dataset = None
                     gc.collect()
-                    c_dir = custom_dir or DEFAULT_CUSTOM_DIR
-                    k_dir = cache_dir or DEFAULT_PATCH_CACHE_DIR
-                    active_train_split = build_or_load_train_round(
-                        round_idx=current_round,
-                        custom_dir=c_dir,
-                        cache_dir=k_dir,
-                        max_cache_gb=max_cache_gb,
-                        force_rebuild=(rebuild_cache and current_epoch == start_epoch),
-                        target_round_patches=target_round_patches,
-                        seed=seed,
-                        stop_file=stop_file,
-                    )
+
+                    # Take prefetched Round N if ready, else build/load synchronously into its slot
+                    prefetched = prefetcher.take(current_round) if prefetcher is not None else None
+                    if prefetched is not None:
+                        active_train_split = prefetched
+                    else:
+                        slot_now = get_train_round_slot_name(current_round)
+                        active_train_split = build_or_load_train_round(
+                            round_idx=current_round,
+                            custom_dir=c_dir,
+                            cache_dir=k_dir,
+                            max_cache_gb=max_cache_gb,
+                            force_rebuild=(rebuild_cache and current_epoch == start_epoch),
+                            target_round_patches=target_round_patches,
+                            seed=seed,
+                            stop_file=stop_file,
+                            slot_name=slot_now,
+                            budget_fraction=round_budget_fraction,
+                        )
                     if active_train_split.stopped_early:
                         active_train_split.close()
                         active_train_split = None
+                        if prefetcher is not None:
+                            prefetcher.cancel_pending()
                         if stop_file is not None:
                             stop_file.unlink(missing_ok=True)
                         print(f"[STOP] Parada segura completada durante extracción de Ronda {current_round}.", flush=True)
                         break
-                    train_dataset = _make_memmap_dataset(active_train_split)
+                    train_dataset = _make_memmap_dataset(active_train_split, raw_gpu_mode=True)
                     train_loader = DataLoader(
                         train_dataset,
                         batch_size=batch_size,
                         shuffle=True,
                         num_workers=0,
+                        pin_memory=use_cuda,
                     )
                     n_patches_now = len(active_train_split)
                     cache_gb_now = _dir_size_bytes(k_dir) / (1024.0 ** 3)
+
+                    # Start async background prefetch of Round N+1 into the alternate slot
+                    need_next_round = bool(
+                        continuous_mode or (current_epoch + epr) < target_end_epoch
+                    )
+                    if need_next_round and prefetcher is not None:
+                        prefetcher.start(
+                            round_idx=current_round + 1,
+                            custom_dir=c_dir,
+                            cache_dir=k_dir,
+                            max_cache_gb=max_cache_gb,
+                            target_round_patches=target_round_patches,
+                            seed=seed,
+                            stop_file=stop_file,
+                            budget_fraction=0.5,
+                        )
             elif cache_dataset is not None:
                 assert active_train_split is not None
-                train_dataset = _make_memmap_dataset(active_train_split)
-                train_loader = DataLoader(
-                    train_dataset,
-                    batch_size=batch_size,
-                    shuffle=True,
-                    num_workers=0,
-                )
                 n_patches_now = len(active_train_split)
                 cache_gb_now = cache_dataset.cache_bytes / (1024.0 ** 3)
             else:
@@ -789,10 +986,8 @@ def train_pytorch(
             batch_losses: List[float] = []
             stopped_mid_epoch = False
 
-            for xb, yb_qp, yb_sc in train_loader:
-                xb = xb.to(dev, dtype=torch.float32, non_blocking=True)
-                yb_qp = yb_qp.to(dev, dtype=torch.float32, non_blocking=True)
-                yb_sc = yb_sc.to(dev, non_blocking=True)
+            for batch in train_loader:
+                xb, yb_qp, yb_sc = _unpack_batch_to_device(batch, dev)
 
                 if augment:
                     xb, yb_qp = _augment_batch_torch(xb, yb_qp, aug_rng)
@@ -828,6 +1023,8 @@ def train_pytorch(
                 if use_cuda
                 else 0.0
             )
+            if streaming_mode:
+                cache_gb_now = _dir_size_bytes(cache_dir or DEFAULT_PATCH_CACHE_DIR) / (1024.0 ** 3)
 
             print(
                 f"[ROUND {current_round} | PATCHES {n_patches_now} | CACHE {cache_gb_now:.2f} GB] "
@@ -839,7 +1036,7 @@ def train_pytorch(
 
             # Rotate to next round after epochs_per_round in streaming mode
             next_round = current_round
-            if streaming_mode and not stopped_mid_epoch and epochs_in_round >= max(1, int(epochs_per_round)):
+            if streaming_mode and not stopped_mid_epoch and epochs_in_round >= epr:
                 next_round = current_round + 1
 
             _save_checkpoint_atomic(
@@ -860,6 +1057,8 @@ def train_pytorch(
                 print(f"[EXPORT] Updated EMA ONNX -> {export_onnx}", flush=True)
 
             if stopped_mid_epoch:
+                if prefetcher is not None:
+                    prefetcher.cancel_pending()
                 assert stop_file is not None
                 stop_file.unlink(missing_ok=True)
                 print(
@@ -884,6 +1083,8 @@ def train_pytorch(
                 if continuous_mode or current_epoch < target_end_epoch:
                     print(f"[ROUND {current_round}] Rotando caché de entrenamiento al siguiente bloque temporal...", flush=True)
     finally:
+        if prefetcher is not None:
+            prefetcher.close()
         if streaming_mode:
             if train_dataset is not None:
                 train_dataset.close()
@@ -915,7 +1116,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default=8,
         help="Epochs trained per rotating train_round cache (default 8).",
     )
-    parser.add_argument("--batch-size", type=int, default=32, help="Mini-batch size (default 32).")
+    parser.add_argument("--batch-size", type=int, default=64, help="Mini-batch size (default 64).")
     parser.add_argument("--samples", type=int, default=24, help="Fallback synthetic frames if PyTorch unavailable.")
     parser.add_argument("--lr", type=float, default=1e-3, help="Initial learning rate.")
     parser.add_argument(

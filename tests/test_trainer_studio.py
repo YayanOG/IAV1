@@ -25,9 +25,11 @@ from src.dataset.patch_cache import (
     compute_av1_oracle_delta_qp,
     compute_temporal_split_bounds,
     discover_custom_media,
+    get_train_round_slot_name,
     pack_yuv420p10_patch,
     sample_round_timestamps,
 )
+from src.gpu_analyzer.hdr_norm import build_perceptual_input_channels_batch_torch
 from src.gpu_analyzer.neural_model import (
     NeuralPerceptualAnalyzer,
     build_perceptual_input_channels,
@@ -405,3 +407,112 @@ def test_round_zero_to_round_one_memmap_overwrite_on_windows(tmp_path: Path) -> 
     assert len(losses) == 2
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     assert int(ckpt["round_idx"]) == 2
+    assert (cache_dir / "train_round_a" / "yuv.npy").is_file()
+    assert (cache_dir / "train_round_b" / "yuv.npy").is_file()
+
+
+def test_gpu_batch_perceptual_channels_exact_onnx_parity() -> None:
+    """Verify vectorized GPU/CPU batch 4-channel builder matches build_perceptual_input_channels (< 1e-6)."""
+    torch = pytest.importorskip("torch")
+    rng = np.random.default_rng(777)
+
+    y_list: List[np.ndarray] = []
+    hdr_list: List[int] = []
+    full_list: List[int] = []
+    ref_list: List[np.ndarray] = []
+
+    for hdr_kind in (0, 1, 2):
+        for is_full in (False, True):
+            y = rng.integers(0, 1024, size=(256, 256), dtype=np.uint16)
+            color = color_info_from_meta(hdr_kind, is_full_range=is_full)
+            ref_4d, _, _ = build_perceptual_input_channels(y, color, prev_perceptual=None)
+            y_list.append(y.astype(np.int16))
+            hdr_list.append(hdr_kind)
+            full_list.append(1 if is_full else 0)
+            ref_list.append(ref_4d[0])
+
+    ref_batch = np.stack(ref_list, axis=0)
+    devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+    for dev_name in devices:
+        dev = torch.device(dev_name)
+        y_t = torch.from_numpy(np.stack(y_list, axis=0)).to(dev)
+        hk_t = torch.tensor(hdr_list, dtype=torch.int8, device=dev)
+        fr_t = torch.tensor(full_list, dtype=torch.uint8, device=dev)
+        out = build_perceptual_input_channels_batch_torch(y_t, hk_t, fr_t).cpu().numpy()
+        assert out.shape == (6, 4, 256, 256)
+        assert out.dtype == np.float32
+        max_diff = float(np.max(np.abs(out - ref_batch)))
+        assert max_diff < 1e-6, f"Parity diff on {dev_name}: {max_diff}"
+
+
+def test_double_buffer_slots_and_safe_stop_during_prefetch(tmp_path: Path) -> None:
+    """Verify alternating train_round_a/b slots and clean graceful stop during background prefetch."""
+    torch = pytest.importorskip("torch")
+    assert get_train_round_slot_name(0) == "train_round_a"
+    assert get_train_round_slot_name(1) == "train_round_b"
+    assert get_train_round_slot_name(2) == "train_round_a"
+
+    custom_dir = tmp_path / "empty_samples"
+    custom_dir.mkdir()
+    cache_dir = tmp_path / "patch_cache"
+    ckpt_path = tmp_path / "checkpoints" / "last_checkpoint.pt"
+    pt_path = tmp_path / "model.pt"
+    stop_file = tmp_path / "STOP_TRAINING"
+
+    # Trigger stop right after epoch 1 saves checkpoint (while Round 1 prefetch is active or finishing)
+    def _trigger_stop_on_ckpt() -> None:
+        deadline = time.monotonic() + 25.0
+        while not ckpt_path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        stop_file.write_text("STOP\n", encoding="utf-8")
+
+    t = threading.Thread(target=_trigger_stop_on_ckpt, daemon=True)
+    t.start()
+    losses = train_perceptual_net.train_pytorch(
+        epochs=0,
+        epochs_per_round=1,
+        batch_size=4,
+        device="cpu",
+        save_pt=pt_path,
+        export_onnx=None,
+        checkpoint_path=ckpt_path,
+        resume=False,
+        stop_file=stop_file,
+        custom_dir=custom_dir,
+        cache_dir=cache_dir,
+        max_cache_gb=0.25,
+        target_val_patches=6,
+        target_round_patches=6,
+        seed=23,
+        augment=False,
+    )
+    t.join(timeout=10.0)
+
+    assert len(losses) >= 1
+    assert ckpt_path.is_file()
+    assert not stop_file.exists()
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    assert int(ckpt["epoch"]) >= 1
+    assert (cache_dir / "train_round_a" / "yuv.npy").is_file()
+
+
+def test_trainer_gui_prefetch_status_indicator() -> None:
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"No GUI display available: {exc}")
+
+    root.withdraw()
+    try:
+        app = trainer_gui.TrainerStudioApp(root, autostart=False)
+        app._handle_telemetry_line(
+            "[PREFETCH] Construyendo Ronda 1 en segundo plano (train_round_b) mientras la GPU entrena..."
+        )
+        assert app.status_var.get() == "ENTRENANDO EN GPU (+ PREFETCH R1)"
+        # Background oracle log for Round 1 must NOT override GPU training state
+        app._handle_telemetry_line("[ROUND 1] [ORACLE] clip.mkv (HDR10 PQ) | rango=[0.0s..10.0s] | ventanas=4")
+        assert app.status_var.get() == "ENTRENANDO EN GPU (+ PREFETCH R1)"
+        app._handle_telemetry_line("[PREFETCH] Ronda 1 lista (train_round_b); cambio inmediato sin espera de GPU.")
+        assert app.status_var.get() == trainer_gui.STATE_TRAINING
+    finally:
+        root.destroy()

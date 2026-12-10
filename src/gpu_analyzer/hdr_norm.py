@@ -6,12 +6,13 @@ on both NumPy arrays (CPU) and PyTorch tensors (CUDA/CPU).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Any, Tuple
+from typing import Any, Dict, Tuple
 
 import numpy as np
 
-from src.color_hdr.inspector import ColorInfo
+from src.color_hdr.inspector import ColorInfo, HDRFormat
 
 # SMPTE ST 2084 (PQ) constants
 PQ_M1: float = 2610.0 / 16384.0
@@ -189,3 +190,91 @@ def normalize_luma_torch(
 
     nits = torch.pow(sig, 2.4) * 100.0
     return sig, nits
+
+
+_LOG1P_10000: float = float(math.log1p(10000.0))
+_LUT_10BIT_NUMPY: Tuple[np.ndarray, np.ndarray] | None = None
+_LUT_10BIT_TORCH_CACHE: Dict[str, Tuple[Any, Any]] = {}
+
+
+def _get_10bit_perceptual_luts_numpy() -> Tuple[np.ndarray, np.ndarray]:
+    """Precompute exact (6, 1024) LUTs for (perceptual_luma, nits_log) via ``normalize_luma_hdr_aware``.
+
+    Row index = ``hdr_kind * 2 + is_full_range`` where ``hdr_kind`` in ``{0=SDR, 1=PQ, 2=HLG}``.
+    Guarantees bit-exact parity with ``build_perceptual_input_channels`` (NumPy / ONNX inference).
+    """
+    global _LUT_10BIT_NUMPY
+    if _LUT_10BIT_NUMPY is not None:
+        return _LUT_10BIT_NUMPY
+
+    codes = np.arange(1024, dtype=np.uint16)
+    lut_perc = np.empty((6, 1024), dtype=np.float32)
+    lut_nits_log = np.empty((6, 1024), dtype=np.float32)
+
+    specs = [
+        (0, False, ColorInfo("bt709", "bt709", "bt709", "tv", 10, "yuv420p10le", HDRFormat.SDR)),
+        (0, True, ColorInfo("bt709", "bt709", "bt709", "pc", 10, "yuv420p10le", HDRFormat.SDR)),
+        (1, False, ColorInfo("bt2020", "smpte2084", "bt2020nc", "tv", 10, "yuv420p10le", HDRFormat.HDR10)),
+        (1, True, ColorInfo("bt2020", "smpte2084", "bt2020nc", "pc", 10, "yuv420p10le", HDRFormat.HDR10)),
+        (2, False, ColorInfo("bt2020", "arib-std-b67", "bt2020nc", "tv", 10, "yuv420p10le", HDRFormat.HLG)),
+        (2, True, ColorInfo("bt2020", "arib-std-b67", "bt2020nc", "pc", 10, "yuv420p10le", HDRFormat.HLG)),
+    ]
+    for hdr_kind, is_full, cinfo in specs:
+        row = hdr_kind * 2 + (1 if is_full else 0)
+        norm = normalize_luma_hdr_aware(codes, cinfo)
+        lut_perc[row] = norm.perceptual_luma.astype(np.float32)
+        lut_nits_log[row] = (np.log1p(np.maximum(norm.nits, 0.0)) / np.log1p(10000.0)).astype(np.float32)
+
+    _LUT_10BIT_NUMPY = (lut_perc, lut_nits_log)
+    return _LUT_10BIT_NUMPY
+
+
+def build_perceptual_input_channels_batch_torch(
+    y_batch: Any,
+    hdr_kinds: Any,
+    is_full_range: Any,
+) -> Any:
+    """Vectorized GPU/CPU batch builder for 4-channel perceptual input ``(B, 4, H, W)`` float32.
+
+    Uses a 24 KB L1-resident exact 10-bit LUT derived directly from ``normalize_luma_hdr_aware``
+    so SDR BT.709 (0), HDR10 PQ (1), and HLG (2) in limited/full range achieve ``< 1e-6``
+    (bit-exact on luma & log-nits) parity with ``build_perceptual_input_channels`` / ONNX
+    inference with zero CPU-GPU synchronization.
+    """
+    import torch  # type: ignore[import-not-found]
+
+    dev = y_batch.device
+    dev_key = str(dev)
+    cached = _LUT_10BIT_TORCH_CACHE.get(dev_key)
+    if cached is None:
+        lp_np, ln_np = _get_10bit_perceptual_luts_numpy()
+        cached = (
+            torch.from_numpy(lp_np).to(device=dev, dtype=torch.float32),
+            torch.from_numpy(ln_np).to(device=dev, dtype=torch.float32),
+        )
+        _LUT_10BIT_TORCH_CACHE[dev_key] = cached
+    lut_perc, lut_nits_log = cached
+
+    mode = (hdr_kinds.to(dtype=torch.long) * 2 + is_full_range.to(dtype=torch.long)).clamp_(0, 5)
+    y_idx = y_batch.to(dtype=torch.long).clamp_(0, 1023)
+    mode_3d = mode.view(-1, 1, 1)
+
+    perceptual = lut_perc[mode_3d, y_idx]
+    nits_log = lut_nits_log[mode_3d, y_idx]
+
+    gx = torch.zeros_like(perceptual)
+    gy = torch.zeros_like(perceptual)
+    gx[:, :, 1:-1] = 0.5 * (perceptual[:, :, 2:] - perceptual[:, :, :-2])
+    gy[:, 1:-1, :] = 0.5 * (perceptual[:, 2:, :] - perceptual[:, :-2, :])
+    grad_mag = torch.sqrt(gx * gx + gy * gy)
+
+    lap = torch.zeros_like(perceptual)
+    lap[:, 1:-1, 1:-1] = torch.abs(
+        perceptual[:, :-2, 1:-1]
+        + perceptual[:, 2:, 1:-1]
+        + perceptual[:, 1:-1, :-2]
+        + perceptual[:, 1:-1, 2:]
+        - 4.0 * perceptual[:, 1:-1, 1:-1]
+    )
+
+    return torch.stack([perceptual, grad_mag, lap, nits_log], dim=1)

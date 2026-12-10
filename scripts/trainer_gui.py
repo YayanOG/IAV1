@@ -49,6 +49,7 @@ STATE_READY = "PAUSADO / LISTO"
 STATE_VAL_FIXED = "CONSTRUYENDO VALIDACIÓN FIJA"
 STATE_ORACLE_ROUND_PREFIX = "ORÁCULO AV1 + RONDA"
 STATE_TRAINING = "ENTRENANDO EN GPU"
+STATE_TRAINING_PREFETCH_PREFIX = "ENTRENANDO EN GPU (+ PREFETCH R"
 STATE_STOPPING = "DETENIENDO DE FORMA SEGURA..."
 
 _TELEMETRY_V2_RE = re.compile(
@@ -80,6 +81,8 @@ _RESUME_RE = re.compile(
 )
 
 _ROUND_EXTRACT_RE = re.compile(r"\[ROUND\s+(?P<round>\d+)\]")
+_PREFETCH_START_RE = re.compile(r"\[PREFETCH\]\s+Construyendo Ronda\s+(?P<round>\d+)")
+_PREFETCH_DONE_RE = re.compile(r"\[PREFETCH\]\s+Ronda\s+(?P<round>\d+)\s+(?:lista|completada)")
 
 
 def parse_telemetry_line(line: str) -> Optional[Dict[str, str]]:
@@ -101,7 +104,7 @@ def build_trainer_command(
     device: str = "cuda",
     epochs: int = 0,
     epochs_per_round: int = 8,
-    batch_size: int = 32,
+    batch_size: int = 64,
     max_cache_gb: float = 4.0,
     resume: bool = True,
     rebuild_cache: bool = False,
@@ -175,6 +178,7 @@ class TrainerStudioApp:
         self.is_closing = False
         self.stop_requested = False
         self._close_deadline_ms = 0
+        self._prefetch_round: Optional[str] = None
 
         # Controls
         self.status_var = tk.StringVar(value=STATE_READY)
@@ -183,7 +187,7 @@ class TrainerStudioApp:
         self.reset_ai_var = tk.BooleanVar(value=False)
         self.cache_gb_var = tk.StringVar(value="4.0")
         self.epochs_per_round_var = tk.StringVar(value="8")
-        self.batch_size_var = tk.StringVar(value="32")
+        self.batch_size_var = tk.StringVar(value="64")
         self.epochs_var = tk.StringVar(value="0")
 
         # Telemetry cards
@@ -428,7 +432,7 @@ class TrainerStudioApp:
 
     def _set_state(self, state: str) -> None:
         self.status_var.set(state)
-        if state == STATE_TRAINING:
+        if state == STATE_TRAINING or state.startswith(STATE_TRAINING_PREFETCH_PREFIX):
             bg = self.GREEN
         elif state == STATE_STOPPING:
             bg = self.RED
@@ -495,8 +499,8 @@ class TrainerStudioApp:
         try:
             batch_size = max(1, int(self.batch_size_var.get()))
         except ValueError:
-            batch_size = 32
-            self.batch_size_var.set("32")
+            batch_size = 64
+            self.batch_size_var.set("64")
 
         try:
             epochs = max(0, int(self.epochs_var.get()))
@@ -588,6 +592,7 @@ class TrainerStudioApp:
                 self._append_log(f"[EXIT] Subproceso finalizado con código {rc}.")
                 self.proc = None
                 self.stop_requested = False
+                self._prefetch_round = None
                 self._set_state(STATE_READY)
                 self.btn_start.configure(state=tk.NORMAL)
                 self.btn_stop.configure(state=tk.DISABLED)
@@ -609,17 +614,33 @@ class TrainerStudioApp:
 
     def _handle_telemetry_line(self, line: str) -> None:
         if "[STOP]" in line:
+            self._prefetch_round = None
             self._set_state(STATE_STOPPING)
         elif not self.stop_requested:
-            if "[VAL_FIXED]" in line:
+            pm_start = _PREFETCH_START_RE.search(line)
+            pm_done = _PREFETCH_DONE_RE.search(line)
+            if pm_start:
+                self._prefetch_round = pm_start.group("round")
+                self._set_state(f"{STATE_TRAINING_PREFETCH_PREFIX}{self._prefetch_round})")
+            elif pm_done:
+                self._prefetch_round = None
+                self._set_state(STATE_TRAINING)
+            elif "[VAL_FIXED]" in line:
                 self._set_state(STATE_VAL_FIXED)
             elif "[EPOCH " in line:
-                self._set_state(STATE_TRAINING)
+                if self._prefetch_round is not None:
+                    self._set_state(f"{STATE_TRAINING_PREFETCH_PREFIX}{self._prefetch_round})")
+                else:
+                    self._set_state(STATE_TRAINING)
             elif "[ROUND " in line and ("[ORACLE]" in line or "Construyendo" in line or "Rotando" in line):
                 rm = _ROUND_EXTRACT_RE.search(line)
                 rnum = rm.group("round") if rm else self.round_var.get()
-                self.round_var.set(rnum)
-                self._set_state(f"{STATE_ORACLE_ROUND_PREFIX} {rnum}")
+                # Do not override GPU training state when log comes from background prefetch round
+                if self._prefetch_round is not None and rnum == self._prefetch_round and "Rotando" not in line:
+                    pass
+                else:
+                    self.round_var.set(rnum)
+                    self._set_state(f"{STATE_ORACLE_ROUND_PREFIX} {rnum}")
             elif "[TRAIN]" in line or "[RESUME]" in line:
                 self._set_state(STATE_TRAINING)
 
