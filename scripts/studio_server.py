@@ -44,6 +44,8 @@ from src.models_registry import (
 UI_DIR = PROJECT_ROOT / "src" / "studio_ui"
 DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "iav1_perceptual_v02.onnx"
 DEFAULT_HISTORY_PATH = PROJECT_ROOT / "temp" / "studio_benchmarks.json"
+DEFAULT_QUEUE_PATH = PROJECT_ROOT / "temp" / "studio_queue.json"
+DEFAULT_PRESETS_PATH = PROJECT_ROOT / "temp" / "studio_presets.json"
 DEFAULT_FRAMES_DIR = PROJECT_ROOT / "temp" / "studio_frames"
 DEFAULT_CLIPS_DIR = PROJECT_ROOT / "temp" / "studio_clips"
 DEFAULT_BENCH_VIDEOS_DIR = PROJECT_ROOT / "temp" / "studio_bench_videos"
@@ -69,6 +71,169 @@ SUPPORTED_VIDEO_EXTS = {
 
 _TK_LOCK = threading.Lock()
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_TEXT_SUB_CODECS = {
+    "subrip",
+    "srt",
+    "ass",
+    "ssa",
+    "webvtt",
+    "mov_text",
+    "text",
+    "utf8",
+}
+
+FACTORY_PRESETS: List[Dict[str, Any]] = [
+    {
+        "id": "factory_iav1_1080p_anime",
+        "name": "IAV1 1080p Anime",
+        "category": "Fábrica IAV1",
+        "builtin": True,
+        "description": "10-bit IAV1 Neural equilibrado para animación 1080p en MKV con audio/subtítulos passthru.",
+        "config": {
+            "engine": "iav1_neural",
+            "mode": "vod",
+            "preset": 6,
+            "crf": 26,
+            "bit_depth": 10,
+            "device": "auto",
+            "range_mode": "full",
+            "options": {
+                "container": "mkv",
+                "web_optimized": False,
+                "preserve_metadata": True,
+                "resolution_limit": "1080p",
+                "keep_aspect": True,
+                "deinterlace": "off",
+                "denoise": "off",
+                "sharpen": "off",
+                "deblock": "off",
+                "fps_mode": "same",
+                "fps_pacing": "cfr",
+                "tune": "vq",
+                "fast_decode": 0,
+                "create_chapters": True,
+            },
+        },
+    },
+    {
+        "id": "factory_iav1_4k_hdr10_archive",
+        "name": "IAV1 4K HDR10 Archivo",
+        "category": "Fábrica IAV1",
+        "builtin": True,
+        "description": "Máxima fidelidad 4K 10-bit preservando metadatos HDR10/HLG, capítulos y pistas originales.",
+        "config": {
+            "engine": "iav1_neural",
+            "mode": "vod",
+            "preset": 4,
+            "crf": 22,
+            "bit_depth": 10,
+            "device": "auto",
+            "range_mode": "full",
+            "options": {
+                "container": "mkv",
+                "web_optimized": False,
+                "preserve_metadata": True,
+                "resolution_limit": "none",
+                "keep_aspect": True,
+                "deinterlace": "off",
+                "denoise": "off",
+                "sharpen": "off",
+                "deblock": "off",
+                "fps_mode": "same",
+                "fps_pacing": "cfr",
+                "tune": "auto",
+                "fast_decode": 0,
+                "create_chapters": True,
+            },
+        },
+    },
+    {
+        "id": "factory_iav1_quick_15s",
+        "name": "IAV1 Prueba Rápida 15s",
+        "category": "Fábrica IAV1",
+        "builtin": True,
+        "description": "Fragmento rápido de 0 a 15 segundos en Preset 8 CRF 30 para validar calidad al instante.",
+        "config": {
+            "engine": "iav1_neural",
+            "mode": "vod",
+            "preset": 8,
+            "crf": 30,
+            "bit_depth": 10,
+            "device": "auto",
+            "range_mode": "seconds",
+            "range_start": 0,
+            "range_end": 15,
+            "options": {
+                "container": "mkv",
+                "web_optimized": False,
+                "preserve_metadata": True,
+                "resolution_limit": "none",
+                "keep_aspect": True,
+                "fps_mode": "same",
+                "fps_pacing": "cfr",
+                "tune": "auto",
+                "fast_decode": 0,
+                "create_chapters": True,
+            },
+        },
+    },
+    {
+        "id": "factory_iav1_web_mp4_1080p",
+        "name": "IAV1 Web MP4 1080p",
+        "category": "Fábrica IAV1",
+        "builtin": True,
+        "description": "MP4 AV1 10-bit optimizado para web (+faststart) con límite 1080p y decodificación rápida.",
+        "config": {
+            "engine": "iav1_neural",
+            "mode": "vod",
+            "preset": 6,
+            "crf": 28,
+            "bit_depth": 10,
+            "device": "auto",
+            "range_mode": "full",
+            "options": {
+                "container": "mp4",
+                "web_optimized": True,
+                "preserve_metadata": True,
+                "resolution_limit": "1080p",
+                "keep_aspect": True,
+                "fps_mode": "same",
+                "fps_pacing": "cfr",
+                "tune": "vq",
+                "fast_decode": 1,
+                "create_chapters": True,
+            },
+        },
+    },
+    {
+        "id": "factory_iav1_live_6mbps",
+        "name": "IAV1 Live Streaming 6Mbps",
+        "category": "Fábrica IAV1",
+        "builtin": True,
+        "description": "Modo Live CBR 6000 kbps en Preset 9 con fast-decode para transmisión en tiempo real.",
+        "config": {
+            "engine": "iav1_neural",
+            "mode": "live",
+            "preset": 9,
+            "bitrate": 6000,
+            "bit_depth": 10,
+            "device": "auto",
+            "range_mode": "full",
+            "options": {
+                "container": "mkv",
+                "web_optimized": False,
+                "preserve_metadata": True,
+                "resolution_limit": "1080p",
+                "keep_aspect": True,
+                "fps_mode": "same",
+                "fps_pacing": "cfr",
+                "tune": "vq",
+                "fast_decode": 1,
+                "create_chapters": False,
+            },
+        },
+    },
+]
 
 
 # ---------------------------------------------------------------------------
@@ -132,15 +297,195 @@ def get_model_info(model_path: Path = DEFAULT_MODEL_PATH) -> Dict[str, Any]:
     }
 
 
-def suggest_output_path(input_path: Path, engine: str = "iav1_neural") -> str:
+def suggest_output_path(
+    input_path: Path,
+    engine: str = "iav1_neural",
+    container: str = "mkv",
+) -> str:
     """Generate an automatic HandBrake-style output path next to the input video."""
     suffix_tag = "iav1" if engine != "svt_standard" else "svtav1"
-    return str(input_path.with_name(f"{input_path.stem}_{suffix_tag}.mkv"))
+    ext = container.lower().lstrip(".") if container else "mkv"
+    if ext not in {"mkv", "mp4", "webm", "ivf"}:
+        ext = "mkv"
+    return str(input_path.with_name(f"{input_path.stem}_{suffix_tag}.{ext}"))
+
+
+def parse_extended_ffprobe(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse audio tracks, subtitle tracks, and chapters from raw ffprobe JSON."""
+    streams = payload.get("streams") or []
+    audio_tracks: List[Dict[str, Any]] = []
+    subtitle_tracks: List[Dict[str, Any]] = []
+    audio_idx = 0
+    sub_idx = 0
+
+    for s in streams:
+        ctype = str(s.get("codec_type") or "").lower()
+        tags = s.get("tags") or {}
+        disp = s.get("disposition") or {}
+        lang = str(tags.get("language") or tags.get("LANGUAGE") or "und")
+        title = str(tags.get("title") or tags.get("TITLE") or "")
+        codec = str(s.get("codec_name") or "unknown").lower()
+
+        if ctype == "audio":
+            sr_raw = s.get("sample_rate")
+            sr = int(sr_raw) if sr_raw and str(sr_raw).isdigit() else 48000
+            br_raw = s.get("bit_rate") or tags.get("BPS")
+            br_kbps = round(int(br_raw) / 1000.0) if br_raw and str(br_raw).isdigit() else None
+            channels = int(s.get("channels") or 2)
+            layout = str(s.get("channel_layout") or (f"{channels}ch"))
+            audio_tracks.append(
+                {
+                    "index": int(s.get("index", audio_idx)),
+                    "audio_index": audio_idx,
+                    "codec": codec,
+                    "language": lang,
+                    "channels": channels,
+                    "channel_layout": layout,
+                    "sample_rate": sr,
+                    "bitrate_kbps": br_kbps,
+                    "title": title,
+                    "default": bool(disp.get("default", 0)),
+                    "forced": bool(disp.get("forced", 0)),
+                }
+            )
+            audio_idx += 1
+        elif ctype == "subtitle":
+            subtitle_tracks.append(
+                {
+                    "index": int(s.get("index", sub_idx)),
+                    "sub_index": sub_idx,
+                    "codec": codec,
+                    "language": lang,
+                    "title": title,
+                    "default": bool(disp.get("default", 0)),
+                    "forced": bool(disp.get("forced", 0)),
+                    "is_text": codec in _TEXT_SUB_CODECS,
+                }
+            )
+            sub_idx += 1
+
+    chapters: List[Dict[str, Any]] = []
+    for i, ch in enumerate(payload.get("chapters") or [], start=1):
+        try:
+            start_sec = float(ch.get("start_time") or 0.0)
+            end_sec = float(ch.get("end_time") or start_sec)
+        except (TypeError, ValueError):
+            start_sec, end_sec = 0.0, 0.0
+        dur_sec = max(0.0, end_sec - start_sec)
+        ch_tags = ch.get("tags") or {}
+        ch_title = str(ch_tags.get("title") or ch_tags.get("TITLE") or f"Capítulo {i}")
+        chapters.append(
+            {
+                "index": i,
+                "start_sec": round(start_sec, 3),
+                "end_sec": round(end_sec, 3),
+                "duration_sec": round(dur_sec, 3),
+                "start_formatted": format_duration(start_sec),
+                "end_formatted": format_duration(end_sec),
+                "duration_formatted": format_duration(dur_sec),
+                "title": ch_title,
+            }
+        )
+
+    return {
+        "audio_tracks": audio_tracks,
+        "subtitle_tracks": subtitle_tracks,
+        "chapters": chapters,
+    }
+
+
+def _probe_streams_and_chapters(video_path: Path, ffprobe_bin: Path) -> Dict[str, Any]:
+    """Run ffprobe to inspect audio tracks, subtitle tracks, and chapters safely."""
+    cmd = [
+        str(ffprobe_bin),
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_streams",
+        "-show_chapters",
+        str(video_path),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {"audio_tracks": [], "subtitle_tracks": [], "chapters": []}
+        payload = json.loads(proc.stdout)
+        return parse_extended_ffprobe(payload)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        return {"audio_tracks": [], "subtitle_tracks": [], "chapters": []}
+
+
+def detect_auto_crop(
+    video_path: str | Path,
+    *,
+    width: int = 0,
+    height: int = 0,
+    duration_sec: float = 0.0,
+    ffmpeg_exe: Path = DEFAULT_FFMPEG_EXE,
+) -> Dict[str, int]:
+    """Run a fast FFmpeg ``cropdetect`` pass to suggest top/bottom/left/right crop values."""
+    path = Path(video_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Video no encontrado: {path}")
+    if not ffmpeg_exe.is_file():
+        raise FileNotFoundError(f"ffmpeg.exe no encontrado en {ffmpeg_exe}")
+
+    seek_sec = round(duration_sec * 0.25, 2) if duration_sec > 4.0 else 0.0
+    cmd = [
+        str(ffmpeg_exe),
+        "-v",
+        "info",
+        "-ss",
+        f"{seek_sec:.2f}",
+        "-i",
+        str(path),
+        "-frames:v",
+        "12",
+        "-vf",
+        "cropdetect=24:2:0",
+        "-f",
+        "null",
+        "-",
+    ]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    matches = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", proc.stderr or "")
+    if not matches:
+        return {"top": 0, "bottom": 0, "left": 0, "right": 0}
+
+    cw, ch, cx, cy = (int(v) for v in matches[-1])
+    src_w = width if width > 0 else (cw + cx * 2)
+    src_h = height if height > 0 else (ch + cy * 2)
+    return {
+        "top": max(0, cy),
+        "bottom": max(0, src_h - ch - cy),
+        "left": max(0, cx),
+        "right": max(0, src_w - cw - cx),
+    }
 
 
 def probe_media_file(
     video_path: str | Path,
     ffprobe_path: Optional[Path] = None,
+    *,
+    detect_crop: bool = False,
+    ffmpeg_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Probe a local video file using bin/ffprobe.exe and IAV1's color inspector."""
     path = Path(video_path)
@@ -156,8 +501,22 @@ def probe_media_file(
             raise FileNotFoundError(f"ffprobe no encontrado en {ffprobe_bin}")
 
     info = inspect_media(path, ffprobe_path=ffprobe_bin)
+    ext = _probe_streams_and_chapters(path, ffprobe_bin)
     size_bytes = path.stat().st_size
     color = info.color
+
+    auto_crop: Optional[Dict[str, int]] = None
+    if detect_crop:
+        try:
+            auto_crop = detect_auto_crop(
+                path,
+                width=info.width,
+                height=info.height,
+                duration_sec=info.duration_sec,
+                ffmpeg_exe=ffmpeg_path or DEFAULT_FFMPEG_EXE,
+            )
+        except Exception:
+            auto_crop = {"top": 0, "bottom": 0, "left": 0, "right": 0}
 
     return {
         "path": str(path.resolve()),
@@ -182,8 +541,13 @@ def probe_media_file(
         "color_primaries": color.color_primaries,
         "color_transfer": color.color_transfer,
         "color_matrix": color.color_matrix,
-        "has_audio": info.has_audio,
-        "has_subtitles": info.has_subtitles,
+        "color_range": color.color_range,
+        "has_audio": info.has_audio or bool(ext["audio_tracks"]),
+        "has_subtitles": info.has_subtitles or bool(ext["subtitle_tracks"]),
+        "audio_tracks": ext["audio_tracks"],
+        "subtitle_tracks": ext["subtitle_tracks"],
+        "chapters": ext["chapters"],
+        "auto_crop": auto_crop,
         "warnings": list(info.warnings),
         "default_output_path": suggest_output_path(path.resolve()),
     }
@@ -295,6 +659,10 @@ def build_encode_command(
     model_path = str(params.get("model_path") or "").strip()
     if model_path and engine != "svt_standard":
         cmd.extend(["--model-path", model_path])
+
+    options_json = str(params.get("options_json") or "").strip()
+    if options_json:
+        cmd.extend(["--options-json", options_json])
 
     return cmd
 
@@ -571,13 +939,188 @@ class BenchmarkHistoryStore:
             return True
 
 
+class StudioQueueStore:
+    """Thread-safe JSON persistence for the IAV1 Studio encoding queue."""
+
+    def __init__(self, queue_path: Path = DEFAULT_QUEUE_PATH) -> None:
+        self.queue_path = Path(queue_path)
+        self._lock = threading.Lock()
+
+    def _read_unlocked(self) -> List[Dict[str, Any]]:
+        if not self.queue_path.is_file():
+            return []
+        try:
+            data = json.loads(self.queue_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    def _write_unlocked(self, items: List[Dict[str, Any]]) -> None:
+        self.queue_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.queue_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.queue_path)
+
+    def list_items(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            return [dict(x) for x in self._read_unlocked()]
+
+    def add(self, payload: Dict[str, Any], title: Optional[str] = None) -> Dict[str, Any]:
+        # Validate core encode parameters before enqueueing
+        build_encode_command(payload)
+        with self._lock:
+            items = self._read_unlocked()
+            in_name = Path(str(payload.get("input_path", ""))).name or "video"
+            out_name = Path(str(payload.get("output_path", ""))).name or "output.mkv"
+            item = {
+                "id": uuid.uuid4().hex[:10],
+                "title": title or f"{in_name} → {out_name}",
+                "status": "pending",
+                "created_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "payload": dict(payload),
+                "error": None,
+                "result": None,
+            }
+            items.append(item)
+            self._write_unlocked(items)
+            return dict(item)
+
+    def remove(self, item_id: str) -> bool:
+        with self._lock:
+            items = self._read_unlocked()
+            new_items = [x for x in items if x.get("id") != item_id]
+            if len(new_items) == len(items):
+                return False
+            self._write_unlocked(new_items)
+            return True
+
+    def reorder(self, item_id: Optional[str] = None, direction: Optional[str] = None, order: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = self._read_unlocked()
+            if isinstance(order, list) and order:
+                by_id = {x["id"]: x for x in items if "id" in x}
+                reordered = [by_id[i] for i in order if i in by_id]
+                remaining = [x for x in items if x.get("id") not in set(order)]
+                items = reordered + remaining
+            elif item_id and direction in {"up", "down"}:
+                idx = next((i for i, x in enumerate(items) if x.get("id") == item_id), -1)
+                if idx >= 0:
+                    target = idx - 1 if direction == "up" else idx + 1
+                    if 0 <= target < len(items):
+                        items[idx], items[target] = items[target], items[idx]
+            self._write_unlocked(items)
+            return [dict(x) for x in items]
+
+    def update_status(
+        self,
+        item_id: str,
+        status: str,
+        *,
+        error: Optional[str] = None,
+        result: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            items = self._read_unlocked()
+            updated = None
+            for item in items:
+                if item.get("id") == item_id:
+                    item["status"] = status
+                    if error is not None:
+                        item["error"] = error
+                    if result is not None:
+                        item["result"] = result
+                    updated = dict(item)
+                    break
+            if updated is not None:
+                self._write_unlocked(items)
+            return updated
+
+    def clear(self, mode: str = "completed") -> int:
+        with self._lock:
+            items = self._read_unlocked()
+            if mode == "all":
+                new_items = [x for x in items if x.get("status") == "running"]
+            else:
+                new_items = [x for x in items if x.get("status") not in {"completed", "failed", "cancelled"}]
+            removed = len(items) - len(new_items)
+            self._write_unlocked(new_items)
+            return removed
+
+
+class StudioPresetStore:
+    """Thread-safe JSON persistence for custom IAV1 Studio presets + built-in factory presets."""
+
+    def __init__(self, presets_path: Path = DEFAULT_PRESETS_PATH) -> None:
+        self.presets_path = Path(presets_path)
+        self._lock = threading.Lock()
+
+    def _read_custom_unlocked(self) -> List[Dict[str, Any]]:
+        if not self.presets_path.is_file():
+            return []
+        try:
+            data = json.loads(self.presets_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except (OSError, json.JSONDecodeError):
+            return []
+
+    def _write_custom_unlocked(self, items: List[Dict[str, Any]]) -> None:
+        self.presets_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.presets_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(items, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(self.presets_path)
+
+    def list_presets(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            custom = self._read_custom_unlocked()
+            return [dict(p) for p in FACTORY_PRESETS] + [dict(p) for p in custom]
+
+    def save(self, name: str, config: Dict[str, Any], description: str = "") -> Dict[str, Any]:
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("El nombre del preajuste es obligatorio.")
+        if not isinstance(config, dict):
+            raise ValueError("La configuración del preajuste debe ser un objeto JSON.")
+        with self._lock:
+            custom = self._read_custom_unlocked()
+            existing_idx = next(
+                (i for i, p in enumerate(custom) if str(p.get("name", "")).lower() == clean_name.lower()),
+                -1,
+            )
+            preset_obj = {
+                "id": custom[existing_idx]["id"] if existing_idx >= 0 else f"user_{uuid.uuid4().hex[:8]}",
+                "name": clean_name,
+                "category": "Personalizados",
+                "builtin": False,
+                "description": (description or "").strip() or "Preajuste personalizado de IAV1 Studio.",
+                "updated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "config": dict(config),
+            }
+            if existing_idx >= 0:
+                custom[existing_idx] = preset_obj
+            else:
+                custom.append(preset_obj)
+            self._write_custom_unlocked(custom)
+            return dict(preset_obj)
+
+    def delete(self, preset_id: str) -> bool:
+        if any(p["id"] == preset_id for p in FACTORY_PRESETS):
+            raise ValueError("No se pueden eliminar los preajustes de fábrica de IAV1.")
+        with self._lock:
+            custom = self._read_custom_unlocked()
+            new_custom = [p for p in custom if p.get("id") != preset_id]
+            if len(new_custom) == len(custom):
+                return False
+            self._write_custom_unlocked(new_custom)
+            return True
+
+
 # ---------------------------------------------------------------------------
-# FFmpeg utilities (trimming & lossless PNG extraction for A/B wipe)
+# FFmpeg utilities (trimming, 10-frame preview & lossless PNG extraction)
 # ---------------------------------------------------------------------------
 
 
 def cleanup_directory(folder: Path, keep_latest: int = 0) -> None:
-    """Delete files in a temp directory, optionally keeping the N newest files."""
+    """Delete files and preview_* subfolders in a temp directory."""
     if not folder.is_dir():
         return
     files = sorted(
@@ -590,6 +1133,93 @@ def cleanup_directory(folder: Path, keep_latest: int = 0) -> None:
             old_file.unlink(missing_ok=True)
         except OSError:
             pass
+
+    preview_dirs = sorted(
+        (p for p in folder.iterdir() if p.is_dir() and p.name.startswith("preview_")),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    keep_dirs = 0 if keep_latest == 0 else min(2, keep_latest)
+    for old_dir in preview_dirs[keep_dirs:]:
+        shutil.rmtree(old_dir, ignore_errors=True)
+
+
+def extract_preview_frames(
+    video_path: str | Path,
+    *,
+    count: int = 10,
+    duration_sec: float = 0.0,
+    frames_dir: Path = DEFAULT_FRAMES_DIR,
+    ffmpeg_exe: Path = DEFAULT_FFMPEG_EXE,
+) -> Dict[str, Any]:
+    """Extract up to ``count`` evenly distributed preview frames for the Summary viewer."""
+    path = Path(video_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Video no encontrado: {path}")
+    if not ffmpeg_exe.is_file():
+        raise FileNotFoundError(f"ffmpeg.exe no encontrado en {ffmpeg_exe}")
+
+    n_frames = max(1, min(10, int(count)))
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    cleanup_directory(frames_dir, keep_latest=8)
+
+    session = f"preview_{uuid.uuid4().hex[:8]}"
+    out_dir = frames_dir / session
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    dur = max(0.0, float(duration_sec))
+    if dur <= 0.5:
+        timestamps = [0.0]
+    else:
+        start = dur * 0.05
+        end = dur * 0.95
+        if n_frames == 1 or end <= start:
+            timestamps = [round(dur * 0.5, 3)]
+        else:
+            step = (end - start) / float(n_frames - 1)
+            timestamps = [round(start + i * step, 3) for i in range(n_frames)]
+
+    extracted: List[Dict[str, Any]] = []
+    for idx, ts in enumerate(timestamps, start=1):
+        fname = f"frame_{idx:02d}.jpg"
+        dst = out_dir / fname
+        cmd = [
+            str(ffmpeg_exe),
+            "-y",
+            "-v",
+            "error",
+            "-ss",
+            f"{ts:.3f}",
+            "-i",
+            str(path),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(960,iw)':-2",
+            "-q:v",
+            "3",
+            str(dst),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=20)
+        if res.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
+            extracted.append(
+                {
+                    "index": len(extracted) + 1,
+                    "timestamp_sec": ts,
+                    "timestamp_formatted": format_duration(ts),
+                    "url": f"/api/preview-frame/{session}/{fname}",
+                }
+            )
+
+    if not extracted:
+        shutil.rmtree(out_dir, ignore_errors=True)
+        raise RuntimeError("No se pudieron extraer fotogramas de previsualización.")
+
+    return {
+        "session": session,
+        "total": len(extracted),
+        "frames": extracted,
+    }
 
 
 def trim_clip_range(
@@ -778,7 +1408,18 @@ def pick_native_file(
                     filetypes=[
                         ("Matroska (*.mkv)", "*.mkv"),
                         ("MP4 (*.mp4)", "*.mp4"),
+                        ("WebM (*.webm)", "*.webm"),
                         ("IVF (*.ivf)", "*.ivf"),
+                    ],
+                )
+            elif mode == "subtitle":
+                chosen = filedialog.askopenfilename(
+                    parent=root,
+                    title=title or "Importar subtítulo externo (.srt, .ass, .vtt)",
+                    initialdir=init_dir,
+                    filetypes=[
+                        ("Subtítulos (*.srt *.ass *.ssa *.vtt)", "*.srt *.ass *.ssa *.vtt"),
+                        ("Todos los archivos", "*.*"),
                     ],
                 )
             else:
@@ -850,8 +1491,10 @@ class StudioJobManager:
         active_model_path: Path = DEFAULT_MODEL_PATH,
         releases_dir: Path = DEFAULT_RELEASES_DIR,
         manifest_path: Path = DEFAULT_MANIFEST_PATH,
+        queue_store: Optional[StudioQueueStore] = None,
     ) -> None:
         self.history_store = history_store
+        self.queue_store = queue_store
         self.iav1_exe = Path(iav1_exe)
         self.ffmpeg_exe = Path(ffmpeg_exe)
         self.clips_dir = Path(clips_dir)
@@ -982,11 +1625,15 @@ class StudioJobManager:
 
     def _maybe_trim(self, payload: Dict[str, Any]) -> Tuple[Path, Optional[Path]]:
         orig_path = Path(str(payload["input_path"]))
-        if payload.get("range_mode") != "seconds":
+        rmode = str(payload.get("range_mode") or "full").lower()
+        if rmode not in {"seconds", "chapters"}:
             return orig_path, None
 
         start_sec = float(payload.get("range_start", 0.0))
         end_sec = float(payload.get("range_end", 15.0))
+        if end_sec <= start_sec:
+            return orig_path, None
+
         with self._lock:
             self._state["stage"] = f"Recortando fragmento ({start_sec:.1f}s → {end_sec:.1f}s)..."
         self._append_log(f"[Studio] Recortando fragmento {start_sec:.1f}s a {end_sec:.1f}s con ffmpeg.exe...")
@@ -999,6 +1646,143 @@ class StudioJobManager:
         )
         self._append_log(f"[Studio] Fragmento listo: {trimmed.name}")
         return trimmed, trimmed
+
+    def _execute_encode_payload(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        trimmed_file: Optional[Path] = None
+        options_file: Optional[Path] = None
+        try:
+            effective_input, trimmed_file = self._maybe_trim(payload)
+            if self._cancel_requested:
+                raise InterruptedError("Cancelado por el usuario.")
+
+            run_params = dict(payload)
+            run_params["input_path"] = str(effective_input)
+            opts_dict = payload.get("options")
+            if isinstance(opts_dict, dict) and opts_dict:
+                self.clips_dir.mkdir(parents=True, exist_ok=True)
+                options_file = self.clips_dir / f"studio_opts_{uuid.uuid4().hex[:8]}.json"
+                options_file.write_text(
+                    json.dumps(opts_dict, indent=2, ensure_ascii=False), encoding="utf-8"
+                )
+                run_params["options_json"] = str(options_file)
+
+            cmd = build_encode_command(run_params, iav1_exe=self.iav1_exe)
+
+            with self._lock:
+                self._state["stage"] = "Codificando con IAV1..."
+                self._state["progress"] = 20
+
+            rc = self._run_subprocess(cmd)
+            if self._cancel_requested:
+                raise InterruptedError("Cancelado por el usuario.")
+            if rc != 0:
+                raise RuntimeError(f"iav1.exe finalizó con código {rc}")
+
+            out_path = Path(str(payload["output_path"]))
+            size_mb = round(out_path.stat().st_size / (1024 * 1024), 3) if out_path.is_file() else 0.0
+            self.register_recent_video(f"Codificado ({out_path.name})", str(out_path))
+            return {
+                "output_path": str(out_path),
+                "output_name": out_path.name,
+                "size_mb": size_mb,
+                "engine": payload.get("engine", "iav1_neural"),
+            }
+        finally:
+            if trimmed_file is not None:
+                trimmed_file.unlink(missing_ok=True)
+            if options_file is not None:
+                options_file.unlink(missing_ok=True)
+
+    def start_queue(self) -> Dict[str, Any]:
+        if self.queue_store is None:
+            raise RuntimeError("Cola no configurada.")
+        pending = [x for x in self.queue_store.list_items() if x.get("status") == "pending"]
+        if not pending:
+            raise ValueError("No hay trabajos pendientes en la cola.")
+        with self._lock:
+            if self._state["status"] == "running":
+                raise RuntimeError("Ya hay un trabajo en ejecución. Detén el actual primero.")
+            job_id = uuid.uuid4().hex[:8]
+            self._cancel_requested = False
+            self._state = {
+                "status": "running",
+                "job_id": job_id,
+                "job_type": "queue",
+                "stage": f"Iniciando cola ({len(pending)} trabajos)...",
+                "progress": 5,
+                "indeterminate": False,
+                "elapsed_sec": 0.0,
+                "started_at": time.time(),
+                "command": [],
+                "logs": [],
+                "result": None,
+                "error": None,
+            }
+        t = threading.Thread(target=self._run_queue_worker, args=(job_id,), daemon=True)
+        t.start()
+        return self.get_status()
+
+    def _run_queue_worker(self, job_id: str) -> None:
+        assert self.queue_store is not None
+        completed_items: List[Dict[str, Any]] = []
+        failed_count = 0
+        try:
+            pending = [x for x in self.queue_store.list_items() if x.get("status") == "pending"]
+            total = max(1, len(pending))
+            for idx, item in enumerate(pending, start=1):
+                if self._cancel_requested:
+                    raise InterruptedError("Cola detenida por el usuario.")
+                item_id = item["id"]
+                self.queue_store.update_status(item_id, "running")
+                with self._lock:
+                    self._state["stage"] = f"Cola ({idx}/{total}): {item.get('title', item_id)}"
+                    self._state["progress"] = int(((idx - 1) / total) * 100)
+                self._append_log(f"=== [Cola {idx}/{total}] {item.get('title', item_id)} ===")
+                try:
+                    res = self._execute_encode_payload(item["payload"])
+                    self.queue_store.update_status(item_id, "completed", result=res)
+                    completed_items.append(res)
+                except InterruptedError:
+                    self.queue_store.update_status(item_id, "cancelled", error="Cancelado")
+                    raise
+                except Exception as exc:
+                    failed_count += 1
+                    self._append_log(f"[ERROR Cola] {exc}")
+                    self.queue_store.update_status(item_id, "failed", error=str(exc))
+
+            elapsed = round(time.time() - (self._state["started_at"] or time.time()), 2)
+            with self._lock:
+                self._state.update(
+                    status="completed",
+                    stage=f"Cola finalizada ({len(completed_items)} OK, {failed_count} error)",
+                    progress=100,
+                    indeterminate=False,
+                    elapsed_sec=elapsed,
+                    result={
+                        "completed": len(completed_items),
+                        "failed": failed_count,
+                        "items": completed_items,
+                        "output_path": completed_items[-1]["output_path"] if completed_items else None,
+                    },
+                )
+        except InterruptedError:
+            elapsed = round(time.time() - (self._state["started_at"] or time.time()), 2)
+            with self._lock:
+                self._state.update(
+                    status="cancelled",
+                    stage="Cola detenida",
+                    indeterminate=False,
+                    elapsed_sec=elapsed,
+                )
+        except Exception as exc:
+            self._append_log(f"[ERROR] {exc}")
+            with self._lock:
+                self._state.update(
+                    status="failed",
+                    stage="Error en cola",
+                    indeterminate=False,
+                    error=str(exc),
+                )
 
     def _run_subprocess(self, cmd: List[str]) -> int:
         with self._lock:
@@ -1040,39 +1824,10 @@ class StudioJobManager:
         return rc
 
     def _run_encode_worker(self, job_id: str, payload: Dict[str, Any]) -> None:
-        trimmed_file: Optional[Path] = None
         try:
-            effective_input, trimmed_file = self._maybe_trim(payload)
-            if self._cancel_requested:
-                raise InterruptedError("Cancelado por el usuario.")
-
-            run_params = dict(payload)
-            run_params["input_path"] = str(effective_input)
-            cmd = build_encode_command(run_params, iav1_exe=self.iav1_exe)
-
-            with self._lock:
-                self._state["stage"] = "Codificando con IAV1..."
-                self._state["progress"] = 20
-
-            rc = self._run_subprocess(cmd)
+            res = self._execute_encode_payload(payload)
             elapsed = round(time.time() - (self._state["started_at"] or time.time()), 2)
-
-            if self._cancel_requested:
-                with self._lock:
-                    self._state.update(
-                        status="cancelled",
-                        stage="Codificación detenida",
-                        indeterminate=False,
-                        elapsed_sec=elapsed,
-                    )
-                return
-
-            if rc != 0:
-                raise RuntimeError(f"iav1.exe finalizó con código {rc}")
-
-            out_path = Path(str(payload["output_path"]))
-            size_mb = round(out_path.stat().st_size / (1024 * 1024), 3) if out_path.is_file() else 0.0
-            self.register_recent_video(f"Codificado ({out_path.name})", str(out_path))
+            res["elapsed_sec"] = elapsed
 
             with self._lock:
                 self._state.update(
@@ -1081,17 +1836,17 @@ class StudioJobManager:
                     progress=100,
                     indeterminate=False,
                     elapsed_sec=elapsed,
-                    result={
-                        "output_path": str(out_path),
-                        "output_name": out_path.name,
-                        "size_mb": size_mb,
-                        "elapsed_sec": elapsed,
-                        "engine": payload.get("engine", "iav1_neural"),
-                    },
+                    result=res,
                 )
         except InterruptedError:
+            elapsed = round(time.time() - (self._state["started_at"] or time.time()), 2)
             with self._lock:
-                self._state.update(status="cancelled", stage="Detenido", indeterminate=False)
+                self._state.update(
+                    status="cancelled",
+                    stage="Codificación detenida",
+                    indeterminate=False,
+                    elapsed_sec=elapsed,
+                )
         except Exception as exc:
             self._append_log(f"[ERROR] {exc}")
             with self._lock:
@@ -1101,9 +1856,6 @@ class StudioJobManager:
                     indeterminate=False,
                     error=str(exc),
                 )
-        finally:
-            if trimmed_file is not None:
-                trimmed_file.unlink(missing_ok=True)
 
     def _run_benchmark_worker(self, job_id: str, payload: Dict[str, Any]) -> None:
         trimmed_file: Optional[Path] = None
@@ -1232,6 +1984,8 @@ class StudioServer(ThreadingHTTPServer):
         manifest_path: Path = DEFAULT_MANIFEST_PATH,
         checkpoint_path: Optional[Path] = DEFAULT_CHECKPOINT_PATH,
         history_path: Path = DEFAULT_HISTORY_PATH,
+        queue_path: Path = DEFAULT_QUEUE_PATH,
+        presets_path: Path = DEFAULT_PRESETS_PATH,
         frames_dir: Path = DEFAULT_FRAMES_DIR,
         clips_dir: Path = DEFAULT_CLIPS_DIR,
         bench_videos_dir: Path = DEFAULT_BENCH_VIDEOS_DIR,
@@ -1253,6 +2007,8 @@ class StudioServer(ThreadingHTTPServer):
         self.ffmpeg_exe = Path(ffmpeg_exe)
         self.ffprobe_exe = Path(ffprobe_exe)
         self.history_store = BenchmarkHistoryStore(history_path)
+        self.queue_store = StudioQueueStore(queue_path)
+        self.preset_store = StudioPresetStore(presets_path)
         self.job_manager = StudioJobManager(
             history_store=self.history_store,
             iav1_exe=iav1_exe,
@@ -1263,6 +2019,7 @@ class StudioServer(ThreadingHTTPServer):
             active_model_path=self.model_path,
             releases_dir=self.releases_dir,
             manifest_path=self.manifest_path,
+            queue_store=self.queue_store,
         )
         super().__init__(server_address, StudioRequestHandler)
 
@@ -1327,6 +2084,37 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Fotograma inválido"}, status=HTTPStatus.BAD_REQUEST)
                 return
             self._send_file(self.server.frames_dir / fname, "image/png")
+            return
+
+        if path.startswith("/api/preview-frame/"):
+            parts = path[len("/api/preview-frame/") :].split("/")
+            if (
+                len(parts) != 2
+                or not parts[0].startswith("preview_")
+                or not _SAFE_FILENAME_RE.match(parts[0])
+                or not _SAFE_FILENAME_RE.match(parts[1])
+                or not (parts[1].endswith(".jpg") or parts[1].endswith(".png"))
+            ):
+                self._send_json({"error": "Previsualización inválida"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            ctype = "image/jpeg" if parts[1].endswith(".jpg") else "image/png"
+            self._send_file(self.server.frames_dir / parts[0] / parts[1], ctype)
+            return
+
+        if path == "/api/queue":
+            items = self.server.queue_store.list_items()
+            st = self.server.job_manager.get_status()
+            self._send_json(
+                {
+                    "items": items,
+                    "pending_count": sum(1 for x in items if x.get("status") == "pending"),
+                    "running": st.get("status") == "running" and st.get("job_type") == "queue",
+                }
+            )
+            return
+
+        if path == "/api/presets":
+            self._send_json({"presets": self.server.preset_store.list_presets()})
             return
 
         if path == "/api/health":
@@ -1401,11 +2189,109 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 if not target:
                     self._send_json({"error": "Se requiere 'path'."}, status=HTTPStatus.BAD_REQUEST)
                     return
-                info = probe_media_file(target, ffprobe_path=self.server.ffprobe_exe)
+                info = probe_media_file(
+                    target,
+                    ffprobe_path=self.server.ffprobe_exe,
+                    detect_crop=bool(body.get("detect_crop", False)),
+                    ffmpeg_path=self.server.ffmpeg_exe,
+                )
                 self.server.job_manager.register_recent_video(
                     f"Origen ({info['filename']})", info["path"]
                 )
                 self._send_json(info)
+                return
+
+            if path == "/api/probe/cropdetect":
+                target = str(body.get("path") or "").strip()
+                if not target:
+                    self._send_json({"error": "Se requiere 'path'."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                crop = detect_auto_crop(
+                    target,
+                    width=int(body.get("width") or 0),
+                    height=int(body.get("height") or 0),
+                    duration_sec=float(body.get("duration_sec") or 0.0),
+                    ffmpeg_exe=self.server.ffmpeg_exe,
+                )
+                self._send_json({"crop": crop})
+                return
+
+            if path == "/api/preview-frames":
+                target = str(body.get("path") or "").strip()
+                if not target:
+                    self._send_json({"error": "Se requiere 'path'."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                res = extract_preview_frames(
+                    target,
+                    count=int(body.get("count") or 10),
+                    duration_sec=float(body.get("duration_sec") or 0.0),
+                    frames_dir=self.server.frames_dir,
+                    ffmpeg_exe=self.server.ffmpeg_exe,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/queue/add":
+                payload = body.get("payload") if isinstance(body.get("payload"), dict) else body
+                item = self.server.queue_store.add(payload, title=body.get("title"))
+                self._send_json(
+                    {"item": item, "items": self.server.queue_store.list_items()},
+                    status=HTTPStatus.CREATED,
+                )
+                return
+
+            if path == "/api/queue/remove":
+                item_id = str(body.get("id") or "")
+                removed = self.server.queue_store.remove(item_id)
+                self._send_json({"removed": removed, "items": self.server.queue_store.list_items()})
+                return
+
+            if path == "/api/queue/reorder":
+                items = self.server.queue_store.reorder(
+                    item_id=body.get("id"),
+                    direction=body.get("direction"),
+                    order=body.get("order") if isinstance(body.get("order"), list) else None,
+                )
+                self._send_json({"items": items})
+                return
+
+            if path == "/api/queue/clear":
+                removed = self.server.queue_store.clear(mode=str(body.get("mode") or "completed"))
+                self._send_json({"removed": removed, "items": self.server.queue_store.list_items()})
+                return
+
+            if path == "/api/queue/start":
+                status = self.server.job_manager.start_queue()
+                self._send_json(status, status=HTTPStatus.ACCEPTED)
+                return
+
+            if path == "/api/presets/save":
+                preset = self.server.preset_store.save(
+                    name=str(body.get("name") or ""),
+                    config=body.get("config") if isinstance(body.get("config"), dict) else {},
+                    description=str(body.get("description") or ""),
+                )
+                self._send_json(
+                    {"preset": preset, "presets": self.server.preset_store.list_presets()},
+                    status=HTTPStatus.CREATED,
+                )
+                return
+
+            if path == "/api/presets/delete":
+                preset_id = str(body.get("id") or "")
+                deleted = self.server.preset_store.delete(preset_id)
+                self._send_json({"deleted": deleted, "presets": self.server.preset_store.list_presets()})
+                return
+
+            if path == "/api/open-folder":
+                raw_path = str(body.get("path") or "").strip()
+                if not raw_path:
+                    self._send_json({"error": "Se requiere 'path'."}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                p = Path(raw_path)
+                target_dir = p if p.is_dir() else p.parent
+                opened = open_folder_in_explorer(target_dir)
+                self._send_json({"opened": opened})
                 return
 
             if path == "/api/encode/start":

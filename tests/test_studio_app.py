@@ -275,3 +275,351 @@ def test_http_endpoints_model_info_and_probe(tmp_path: Path, monkeypatch: pytest
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def test_video_filter_chain_crop_scale_pad_and_filters() -> None:
+    from src.encoder.options import EncodeOptions, build_video_filter_chain
+
+    opts = EncodeOptions.from_dict(
+        {
+            "deinterlace": "bwdif",
+            "deblock": "light",
+            "denoise": "hqdn3d_light",
+            "hflip": True,
+            "rotate": 90,
+            "crop_top": 20,
+            "crop_bottom": 20,
+            "crop_left": 10,
+            "crop_right": 10,
+            "resolution_limit": "720p",
+            "keep_aspect": True,
+            "pad_top": 10,
+            "pad_bottom": 10,
+            "pad_color": "black",
+            "sharpen": "light",
+            "grayscale": True,
+            "fps_mode": "24",
+        }
+    )
+    vf, out_w, out_h = build_video_filter_chain(
+        opts,
+        source_width=1920,
+        source_height=1080,
+        base_vf_chain=["format=yuv420p10le"],
+    )
+    joined = ",".join(vf)
+    assert "bwdif=" in joined
+    assert "deblock=" in joined
+    assert "hqdn3d=" in joined
+    assert "hflip" in vf
+    assert "transpose=1" in vf
+    assert "crop=1060:1880:10:20" in vf
+    assert any(f.startswith("scale=") and "flags=lanczos" in f for f in vf)
+    assert any(f.startswith("pad=") and "color=black" in f for f in vf)
+    assert any(f.startswith("unsharp=") for f in vf)
+    assert "hue=s=0" in vf
+    assert "fps=24" in vf
+    assert vf[-1] == "format=yuv420p10le"
+    assert out_w % 2 == 0 and out_h % 2 == 0
+    assert out_h <= 740
+
+
+def test_mux_command_audio_subtitles_chapters_and_faststart(tmp_path: Path) -> None:
+    from src.encoder.options import (
+        EncodeOptions,
+        write_ffmetadata_chapters,
+    )
+    from src.encoder.svt_av1 import build_ffmpeg_mux_command
+
+    ext_srt = tmp_path / "subs_es.srt"
+    ext_srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nHola\n", encoding="utf-8")
+
+    opts = EncodeOptions.from_dict(
+        {
+            "container": "mp4",
+            "web_optimized": True,
+            "preserve_metadata": True,
+            "color_range": "full",
+            "audio_tracks": [
+                {"source_index": 0, "codec": "copy", "language": "jpn", "title": "Original"},
+                {
+                    "source_index": 1,
+                    "codec": "opus",
+                    "bitrate_kbps": 192,
+                    "mixdown": "stereo",
+                    "sample_rate": 48000,
+                    "gain_db": 3.0,
+                    "language": "spa",
+                },
+            ],
+            "subtitle_tracks": [
+                {"source_type": "embedded", "source_index": 0, "default": True, "forced": False, "language": "spa"},
+                {"source_type": "external", "file_path": str(ext_srt), "default": False, "forced": True, "language": "spa"},
+            ],
+            "create_chapters": True,
+            "chapters": [
+                {"index": 1, "start_sec": 0.0, "end_sec": 60.0, "title": "Intro"},
+                {"index": 2, "start_sec": 60.0, "end_sec": 180.0, "title": "Episodio"},
+            ],
+        }
+    )
+
+    ch_meta = write_ffmetadata_chapters(opts.chapters or [], tmp_path / "chapters.ffmeta")
+    assert "[CHAPTER]" in ch_meta.read_text(encoding="utf-8")
+
+    stream_info = VideoStreamInfo(
+        path="input.mkv",
+        codec_name="hevc",
+        width=1920,
+        height=1080,
+        fps_num=24,
+        fps_den=1,
+        duration_sec=180.0,
+        nb_frames=4320,
+        color=ColorInfo(),
+        has_audio=True,
+        has_subtitles=True,
+    )
+
+    cmd = build_ffmpeg_mux_command(
+        ffmpeg_binary="ffmpeg.exe",
+        encoded_ivf=tmp_path / "enc.ivf",
+        original_input=tmp_path / "input.mkv",
+        output_path=tmp_path / "out.mp4",
+        stream_info=stream_info,
+        encode_options=opts,
+        chapters_meta_path=ch_meta,
+    )
+    assert "-c:a:0" in cmd and "copy" in cmd
+    assert "-c:a:1" in cmd and "libopus" in cmd
+    assert "-b:a:1" in cmd and "192k" in cmd
+    assert "-ac:a:1" in cmd and "2" in cmd
+    assert "-ar:a:1" in cmd and "48000" in cmd
+    assert "-filter:a:1" in cmd and "volume=+3.0dB" in cmd
+    assert str(ext_srt) in cmd
+    assert "-c:s:0" in cmd and "mov_text" in cmd
+    assert "-disposition:s:0" in cmd and "default" in cmd
+    assert "-disposition:s:1" in cmd and "forced" in cmd
+    assert "-map_chapters" in cmd
+    assert "-movflags" in cmd and "+faststart" in cmd
+    assert "-color_range" in cmd and "pc" in cmd
+
+
+def test_svt_extra_options_validation_and_cli_options_json(tmp_path: Path) -> None:
+    from src.encoder.capabilities import EncoderCapabilities
+    from src.encoder.options import EncodeOptions, parse_extra_svt_options
+    from src.encoder.svt_av1 import EncodeOverrides, build_svt_av1_command
+    from src.color_hdr.pixel_format import plan_pixel_pipeline
+    from src.profiles.loader import load_profile
+
+    parsed_pairs = parse_extra_svt_options("film-grain=8:enable-overlays=1")
+    assert parsed_pairs == [("--film-grain", "8"), ("--enable-overlays", "1")]
+
+    with pytest.raises(ValueError):
+        parse_extra_svt_options("film-grain=8; rm -rf /")
+
+    caps = EncoderCapabilities(
+        flags=frozenset(
+            {
+                "--tune",
+                "--fast-decode",
+                "--profile",
+                "--level",
+                "--film-grain",
+                "--color-range",
+                "--color-primaries",
+                "--transfer-characteristics",
+                "--matrix-coefficients",
+            }
+        ),
+        max_tune=3,
+        is_psy_build=True,
+    )
+    stream_info = VideoStreamInfo(
+        path="in.mkv",
+        codec_name="h264",
+        width=1920,
+        height=1080,
+        fps_num=24,
+        fps_den=1,
+        duration_sec=10.0,
+        nb_frames=240,
+        color=ColorInfo(),
+    )
+    opts = EncodeOptions.from_dict(
+        {
+            "tune": "ssim",
+            "fast_decode": 2,
+            "encoder_profile": "main",
+            "encoder_level": "4.1",
+            "extra_options": "film-grain=8",
+        }
+    )
+    cmd, _ = build_svt_av1_command(
+        svt_binary="SvtAv1EncApp.exe",
+        output_ivf=tmp_path / "out.ivf",
+        stream_info=stream_info,
+        pixel_plan=plan_pixel_pipeline(stream_info.color),
+        profile=load_profile("vod"),
+        capabilities=caps,
+        overrides=EncodeOverrides(crf=28, preset=6),
+        encode_options=opts,
+    )
+    assert "--tune" in cmd and cmd[cmd.index("--tune") + 1] == "2"
+    assert "--fast-decode" in cmd and cmd[cmd.index("--fast-decode") + 1] == "2"
+    assert "--profile" in cmd and cmd[cmd.index("--profile") + 1] == "0"
+    assert "--level" in cmd and cmd[cmd.index("--level") + 1] == "4.1"
+    assert "--film-grain" in cmd and cmd[cmd.index("--film-grain") + 1] == "8"
+
+    # CLI accepts --options-json without breaking existing args
+    parser = build_parser()
+    cli_cmd = studio_server.build_encode_command(
+        {
+            "input_path": "a.mkv",
+            "output_path": "b.mkv",
+            "options_json": str(tmp_path / "opts.json"),
+        },
+        iav1_exe=Path("iav1.exe"),
+    )
+    ns = parser.parse_args(cli_cmd[1:])
+    assert ns.options_json == str(tmp_path / "opts.json")
+
+
+def test_http_queue_presets_and_extended_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_video = tmp_path / "movie.mkv"
+    fake_video.write_bytes(b"stub" * 512)
+    fake_ffprobe = tmp_path / "ffprobe.exe"
+    fake_ffprobe.write_bytes(b"stub")
+
+    def _fake_inspect(path: Path | str, ffprobe_path: Path | None = None) -> VideoStreamInfo:
+        return VideoStreamInfo(
+            path=str(path),
+            codec_name="hevc",
+            width=1920,
+            height=1080,
+            fps_num=24,
+            fps_den=1,
+            duration_sec=300.0,
+            nb_frames=7200,
+            color=ColorInfo(bit_depth=10, pix_fmt="yuv420p10le"),
+            has_audio=True,
+            has_subtitles=True,
+        )
+
+    def _fake_ext_probe(video_path: Path, ffprobe_bin: Path) -> Dict[str, Any]:
+        return studio_server.parse_extended_ffprobe(
+            {
+                "streams": [
+                    {
+                        "index": 1,
+                        "codec_type": "audio",
+                        "codec_name": "flac",
+                        "channels": 6,
+                        "channel_layout": "5.1",
+                        "sample_rate": "48000",
+                        "tags": {"language": "jpn", "title": "Japonés 5.1"},
+                        "disposition": {"default": 1, "forced": 0},
+                    },
+                    {
+                        "index": 2,
+                        "codec_type": "subtitle",
+                        "codec_name": "ass",
+                        "tags": {"language": "spa", "title": "Español"},
+                        "disposition": {"default": 1, "forced": 0},
+                    },
+                ],
+                "chapters": [
+                    {"start_time": "0.0", "end_time": "90.0", "tags": {"title": "Opening"}},
+                    {"start_time": "90.0", "end_time": "300.0", "tags": {"title": "Parte A"}},
+                ],
+            }
+        )
+
+    monkeypatch.setattr(studio_server, "inspect_media", _fake_inspect)
+    monkeypatch.setattr(studio_server, "_probe_streams_and_chapters", _fake_ext_probe)
+
+    server = studio_server.create_studio_server(
+        host="127.0.0.1",
+        port=0,
+        history_path=tmp_path / "bench.json",
+        queue_path=tmp_path / "queue.json",
+        presets_path=tmp_path / "presets.json",
+        frames_dir=tmp_path / "frames",
+        ffprobe_exe=fake_ffprobe,
+    )
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        base = f"http://127.0.0.1:{port}"
+
+        # Extended /api/probe
+        st, probe = _http_json(f"{base}/api/probe", "POST", {"path": str(fake_video)})
+        assert st == 200
+        assert len(probe["audio_tracks"]) == 1
+        assert probe["audio_tracks"][0]["codec"] == "flac"
+        assert probe["audio_tracks"][0]["language"] == "jpn"
+        assert len(probe["subtitle_tracks"]) == 1
+        assert probe["subtitle_tracks"][0]["is_text"] is True
+        assert len(probe["chapters"]) == 2
+        assert probe["chapters"][0]["title"] == "Opening"
+
+        # Queue CRUD & reorder
+        st, q0 = _http_json(f"{base}/api/queue")
+        assert st == 200 and q0["items"] == []
+
+        st, q_add1 = _http_json(
+            f"{base}/api/queue/add",
+            "POST",
+            {"payload": {"input_path": str(fake_video), "output_path": str(tmp_path / "out1.mkv")}},
+        )
+        assert st == 201
+        id1 = q_add1["item"]["id"]
+
+        st, q_add2 = _http_json(
+            f"{base}/api/queue/add",
+            "POST",
+            {"payload": {"input_path": str(fake_video), "output_path": str(tmp_path / "out2.mkv")}},
+        )
+        assert st == 201
+        id2 = q_add2["item"]["id"]
+
+        st, q_reord = _http_json(
+            f"{base}/api/queue/reorder", "POST", {"id": id2, "direction": "up"}
+        )
+        assert st == 200
+        assert [x["id"] for x in q_reord["items"]] == [id2, id1]
+
+        st, q_rem = _http_json(f"{base}/api/queue/remove", "POST", {"id": id1})
+        assert st == 200 and q_rem["removed"] is True
+        assert len(q_rem["items"]) == 1
+
+        st, q_clr = _http_json(f"{base}/api/queue/clear", "POST", {"mode": "all"})
+        assert st == 200 and q_clr["items"] == []
+
+        # Presets CRUD
+        st, p0 = _http_json(f"{base}/api/presets")
+        assert st == 200
+        assert any(p["name"] == "IAV1 1080p Anime" for p in p0["presets"])
+
+        st, p_save = _http_json(
+            f"{base}/api/presets/save",
+            "POST",
+            {"name": "Mi Preset Test", "description": "Custom", "config": {"crf": 24, "preset": 5}},
+        )
+        assert st == 201
+        custom_id = p_save["preset"]["id"]
+
+        # Factory preset deletion must be rejected
+        st_bad, _ = _http_json(
+            f"{base}/api/presets/delete", "POST", {"id": "factory_iav1_1080p_anime"}
+        )
+        assert st_bad == 400
+
+        st_del, p_del = _http_json(f"{base}/api/presets/delete", "POST", {"id": custom_id})
+        assert st_del == 200 and p_del["deleted"] is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)

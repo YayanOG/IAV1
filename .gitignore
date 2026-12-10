@@ -20,6 +20,8 @@ temp/
 temp/STOP_TRAINING
 temp/patch_cache/
 temp/studio_benchmarks.json
+temp/studio_queue.json
+temp/studio_presets.json
 temp/studio_frames/
 tmp/
 benchmark_results/

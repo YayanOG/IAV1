@@ -23,6 +23,7 @@ from src.profiles.loader import EncodingProfile, load_profile
 
 from .binary_resolver import resolve_toolchain
 from .capabilities import EncoderCapabilities, detect_encoder_capabilities
+from .options import EncodeOptions, build_video_filter_chain, write_ffmetadata_chapters
 from .roi_writer import write_roi_map_file
 from .svt_av1 import (
     EncodeOverrides,
@@ -60,9 +61,12 @@ def _run_perceptual_analysis_pass(
     target_bit_depth: int,
     vf_chain: List[str],
     analyzer: BasePerceptualAnalyzer,
+    effective_width: Optional[int] = None,
+    effective_height: Optional[int] = None,
 ) -> List[FrameAnalysis]:
     """Decode luma frames via FFmpeg pipe and run the perceptual analyzer per frame."""
-    width, height = stream_info.width, stream_info.height
+    width = effective_width if effective_width is not None else stream_info.width
+    height = effective_height if effective_height is not None else stream_info.height
     if target_bit_depth > 8:
         out_pix_fmt = "gray10le" if target_bit_depth == 10 else "gray12le"
         bytes_per_sample = 2
@@ -138,6 +142,7 @@ def encode_video(
     analyzer: Optional[BasePerceptualAnalyzer] = None,
     model_path: Optional[Path | str] = None,
     bin_dir: Optional[Path] = None,
+    encode_options: Optional[EncodeOptions] = None,
 ) -> EncodeResult:
     """Execute the complete IAV1 encoding pipeline from inspection to muxed AV1 output."""
     in_path = Path(input_path).resolve()
@@ -238,6 +243,14 @@ def encode_video(
             else:
                 warnings.append(dv_res.message)
 
+        full_vf_chain, eff_w, eff_h = build_video_filter_chain(
+            options=encode_options,
+            source_width=stream_info.width,
+            source_height=stream_info.height,
+            base_vf_chain=pixel_plan.ffmpeg_vf_chain,
+            source_path=in_path,
+        )
+
         roi_map_path: Optional[Path] = None
         analyzer_backend = "disabled"
         avg_analysis_ms = 0.0
@@ -273,16 +286,18 @@ def encode_video(
                 input_path=in_path,
                 stream_info=stream_info,
                 target_bit_depth=pixel_plan.target_bit_depth,
-                vf_chain=pixel_plan.ffmpeg_vf_chain,
+                vf_chain=full_vf_chain,
                 analyzer=active_analyzer,
+                effective_width=eff_w,
+                effective_height=eff_h,
             )
             if analyses:
                 roi_map_path = work_dir / "iav1_roi_map.txt"
                 frames_analyzed = write_roi_map_file(
                     analyses=analyses,
                     output_path=roi_map_path,
-                    width=stream_info.width,
-                    height=stream_info.height,
+                    width=eff_w,
+                    height=eff_h,
                     block_size=profile.analyzer.block_size,
                 )
                 analyzer_backend = analyses[0].backend
@@ -312,6 +327,7 @@ def encode_video(
             hdr10plus_json_path=hdr10plus_json,
             dovi_rpu_path=dovi_rpu,
             input_source="stdin",
+            encode_options=encode_options,
         )
         warnings.extend(svt_warnings)
 
@@ -319,6 +335,7 @@ def encode_video(
             ffmpeg_binary=ffmpeg_bin,
             input_path=in_path,
             pixel_plan=pixel_plan,
+            vf_chain=full_vf_chain,
         )
 
         # Stream YUV4MPEG2 from FFmpeg directly into SvtAv1EncApp stdin
@@ -350,12 +367,24 @@ def encode_video(
         if out_path.suffix.lower() == ".ivf":
             shutil.copy2(encoded_ivf, out_path)
         else:
+            chapters_meta_path: Optional[Path] = None
+            if (
+                encode_options is not None
+                and encode_options.create_chapters
+                and encode_options.chapters
+            ):
+                chapters_meta_path = write_ffmetadata_chapters(
+                    encode_options.chapters,
+                    work_dir / "chapters.ffmeta",
+                )
             mux_cmd = build_ffmpeg_mux_command(
                 ffmpeg_binary=ffmpeg_bin,
                 encoded_ivf=encoded_ivf,
                 original_input=in_path,
                 output_path=out_path,
                 stream_info=stream_info,
+                encode_options=encode_options,
+                chapters_meta_path=chapters_meta_path,
             )
             mux_proc = subprocess.run(
                 mux_cmd,

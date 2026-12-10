@@ -27,6 +27,7 @@ from src.dataset.auto_dataset import (
     list_custom_samples,
 )
 from src.encoder.binary_resolver import resolve_executable
+from src.encoder.options import EncodeOptions
 from src.encoder.pipeline import encode_video
 
 
@@ -71,6 +72,11 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_encode(args: argparse.Namespace) -> int:
+    encode_options = (
+        EncodeOptions.from_json_file(args.options_json)
+        if getattr(args, "options_json", None)
+        else None
+    )
     res = encode_video(
         input_path=args.input,
         output_path=args.output,
@@ -85,6 +91,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         use_psy_tuning=not args.no_psy,
         analyzer_mode=args.analyzer,
         model_path=args.model_path,
+        encode_options=encode_options,
     )
     print(f"IAV1 Encode Complete ({res.mode} | {res.encoder_backend})")
     print("-" * 64)
@@ -210,6 +217,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_enc.add_argument("--no-roi", action="store_true", help="Disable perceptual Delta-QP ROI map.")
     p_enc.add_argument("--no-psy", action="store_true", help="Disable SVT-AV1-PSY tuning parameters.")
+    p_enc.add_argument(
+        "--options-json",
+        default=None,
+        help="Optional JSON file with HandBrake-style filters, audio/subtitle/chapter and SVT-AV1 options.",
+    )
     p_enc.set_defaults(func=_cmd_encode)
 
     # inspect

@@ -11,6 +11,14 @@
     selectedModelPath: "",
     selectedModelName: "Latest (En entrenamiento)",
     lastPackagedNotes: "",
+    presets: [],
+    activePresetId: "",
+    queue: [],
+    previewFrames: [],
+    previewIndex: 0,
+    audioTracks: null, // null = passthru all; array = explicit tracks
+    subtitleTracks: null, // null = passthru all; array = explicit tracks
+    chapters: [],
     pollTimer: null,
     lastJobStatus: "idle",
     zoom: 1,
@@ -56,6 +64,15 @@
     return Number(val).toFixed(digits);
   }
 
+  function formatSec(sec) {
+    const total = Math.max(0, Math.round(Number(sec) || 0));
+    const hrs = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(s)}` : `${pad(mins)}:${pad(s)}`;
+  }
+
   function switchTab(tabName) {
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       const active = btn.dataset.tab === tabName;
@@ -63,7 +80,43 @@
       btn.setAttribute("aria-selected", active ? "true" : "false");
     });
     document.querySelectorAll(".tab-panel").forEach((panel) => {
-      panel.classList.toggle("active", panel.id === `panel-${tabName}`);
+      const active = panel.id === `panel-${tabName}`;
+      panel.classList.toggle("active", active);
+      panel.hidden = !active;
+    });
+  }
+
+  function switchSubtab(subName) {
+    document.querySelectorAll(".subtab-btn").forEach((btn) => {
+      const active = btn.dataset.subtab === subName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      if (active && btn.scrollIntoView) {
+        btn.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    });
+    document.querySelectorAll(".subtab-panel").forEach((panel) => {
+      const active = panel.id === `subpanel-${subName}`;
+      panel.classList.toggle("active", active);
+      panel.hidden = !active;
+    });
+  }
+
+  // Light-dismiss fallback for browsers without native <dialog closedby="any">
+  function setupDialogFallbacks() {
+    if ("closedBy" in HTMLDialogElement.prototype) return;
+    const isOutside = (e, dialog) => {
+      const r = dialog.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    document.querySelectorAll('dialog[closedby="any"]').forEach((dialog) => {
+      let pressedOutside = false;
+      dialog.addEventListener("pointerdown", (e) => {
+        pressedOutside = isOutside(e, dialog);
+      });
+      dialog.addEventListener("pointerup", (e) => {
+        if (pressedOutside && isOutside(e, dialog)) dialog.close();
+      });
     });
   }
 
@@ -317,7 +370,7 @@
     }
   }
 
-  // ---------- Source Video Probing ----------
+  // ---------- Source Video Probing & 10-Frame Preview ----------
   async function loadSourceVideo(filePath) {
     if (!filePath) return;
     try {
@@ -330,16 +383,23 @@
       nameEl.title = info.path;
       nameEl.classList.remove("placeholder");
 
-      const pills = [];
-      pills.push(`<span class="pill">${escapeHtml(info.resolution)}</span>`);
-      pills.push(`<span class="pill">${escapeHtml(info.fps_label)}</span>`);
-      pills.push(`<span class="pill">${escapeHtml(info.duration_formatted)}</span>`);
-      pills.push(`<span class="pill pill-10bit">${escapeHtml(info.bit_depth_label)}</span>`);
+      const nAudio = (info.audio_tracks || []).length;
+      const nSubs = (info.subtitle_tracks || []).length;
+      const nChap = (info.chapters || []).length;
+      const pills = [
+        `<span class="pill">${escapeHtml(info.resolution)}</span>`,
+        `<span class="pill">${escapeHtml(info.fps_label)}</span>`,
+        `<span class="pill">${escapeHtml(info.duration_formatted)}</span>`,
+        `<span class="pill pill-10bit">${escapeHtml(info.bit_depth_label)}</span>`,
+      ];
       const isHdr = info.hdr_format && info.hdr_format !== "sdr";
       pills.push(`<span class="pill ${isHdr ? "pill-hdr" : ""}">${escapeHtml(info.color_label)}</span>`);
+      pills.push(`<span class="pill">Audio: ${nAudio}</span>`);
+      if (nSubs > 0) pills.push(`<span class="pill">Subs: ${nSubs}</span>`);
+      if (nChap > 0) pills.push(`<span class="pill">Cap: ${nChap}</span>`);
       $("source-pills").innerHTML = pills.join("");
 
-      // Update range max
+      // Range limits
       const maxSec = Math.max(1, Math.floor(info.duration_sec || 15));
       $("range-end").max = String(maxSec);
       $("range-start").max = String(Math.max(0, maxSec - 1));
@@ -347,30 +407,516 @@
         $("range-end").value = String(Math.min(15, maxSec));
       }
 
-      // Suggest output path
-      updateSuggestedOutput();
+      // Initialize tracks & chapters from probed source
+      state.audioTracks = (info.audio_tracks || []).map((t) => ({
+        source_index: t.audio_index,
+        codec: "copy",
+        bitrate_kbps: t.bitrate_kbps || 192,
+        mixdown: "original",
+        sample_rate: "auto",
+        gain_db: 0,
+        language: t.language || "",
+        title: t.title || "",
+      }));
+      state.subtitleTracks = (info.subtitle_tracks || []).map((s) => ({
+        source_type: "embedded",
+        source_index: s.sub_index,
+        file_path: "",
+        forced: Boolean(s.forced),
+        default: Boolean(s.default),
+        burn_in: false,
+        language: s.language || "",
+        title: s.title || "",
+        codec: s.codec || "",
+      }));
+      state.chapters = (info.chapters || []).map((c) => ({ ...c }));
+
+      renderAudioTracks();
+      renderSubtitleTracks();
+      renderChapters();
+      populateChapterRangeSelects();
+
+      // Enable toolbar controls
       $("btn-start-encode").disabled = false;
+      $("btn-add-queue").disabled = false;
+      $("btn-open-preview").disabled = false;
+      $("btn-refresh-preview").disabled = false;
+      $("btn-auto-crop").disabled = false;
+
+      updateSuggestedOutput();
       refreshVideoSelectors();
       updateEncodeSummary();
-      showToast(`Video cargado: ${info.filename}`, "success");
+      showToast(`Fuente cargada: ${info.filename}`, "success");
+
+      // Automatically fetch 10-frame preview in background
+      loadPreviewFrames();
     } catch (err) {
       showToast(err.message, "error");
     }
   }
 
+  async function loadPreviewFrames() {
+    if (!state.source) return;
+    const btn = $("btn-refresh-preview");
+    btn.disabled = true;
+    btn.textContent = "Cargando...";
+    try {
+      const res = await api("/api/preview-frames", "POST", {
+        path: state.source.path,
+        count: 10,
+        duration_sec: state.source.duration_sec || 0,
+      });
+      state.previewFrames = res.frames || [];
+      state.previewIndex = 0;
+      renderPreviewFrame();
+    } catch (err) {
+      showToast(`Previsualización: ${err.message}`, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Cargar 10 fotogramas";
+    }
+  }
+
+  function renderPreviewFrame() {
+    const frames = state.previewFrames;
+    const total = frames.length;
+    const img = $("preview-img");
+    const ph = $("preview-placeholder");
+    const badge = $("preview-time-badge");
+
+    if (!total) {
+      img.classList.add("hidden");
+      badge.classList.add("hidden");
+      ph.classList.remove("hidden");
+      $("preview-counter").textContent = "0 de 10";
+      $("btn-prev-frame").disabled = true;
+      $("btn-next-frame").disabled = true;
+      return;
+    }
+
+    const idx = Math.max(0, Math.min(total - 1, state.previewIndex));
+    state.previewIndex = idx;
+    const f = frames[idx];
+    img.src = f.url;
+    img.classList.remove("hidden");
+    ph.classList.add("hidden");
+    badge.textContent = f.timestamp_formatted || formatSec(f.timestamp_sec);
+    badge.classList.remove("hidden");
+    $("preview-counter").textContent = `${idx + 1} de ${total}`;
+    $("btn-prev-frame").disabled = idx <= 0;
+    $("btn-next-frame").disabled = idx >= total - 1;
+  }
+
+  async function runAutoCrop() {
+    if (!state.source) return;
+    const btn = $("btn-auto-crop");
+    btn.disabled = true;
+    btn.textContent = "Detectando...";
+    try {
+      const res = await api("/api/probe/cropdetect", "POST", {
+        path: state.source.path,
+        width: state.source.width,
+        height: state.source.height,
+        duration_sec: state.source.duration_sec,
+      });
+      const c = res.crop || { top: 0, bottom: 0, left: 0, right: 0 };
+      $("opt-crop-top").value = String(c.top || 0);
+      $("opt-crop-bottom").value = String(c.bottom || 0);
+      $("opt-crop-left").value = String(c.left || 0);
+      $("opt-crop-right").value = String(c.right || 0);
+      updateEncodeSummary();
+      showToast(`Recorte detectado: T${c.top} B${c.bottom} L${c.left} R${c.right}`, "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Detectar Automático";
+    }
+  }
+
+  // ---------- Audio, Subtitles & Chapters Tables ----------
+  function renderAudioTracks() {
+    const tbody = $("audio-tracks-body");
+    const srcAudio = state.source?.audio_tracks || [];
+    const list = state.audioTracks;
+
+    if (!list || !list.length) {
+      tbody.innerHTML =
+        '<tr><td colspan="8" class="empty-cell">Sin pistas de audio seleccionadas (sin audio en salida si se limpió, o Passthru por defecto sin fuente).</td></tr>';
+      updateEncodeSummary();
+      return;
+    }
+
+    tbody.innerHTML = list
+      .map((tr, idx) => {
+        const srcOpts = srcAudio.length
+          ? srcAudio
+              .map(
+                (s) =>
+                  `<option value="${s.audio_index}" ${s.audio_index === tr.source_index ? "selected" : ""}>#${s.audio_index + 1} ${escapeHtml(s.language.toUpperCase())} · ${escapeHtml(s.codec.toUpperCase())} ${escapeHtml(s.channel_layout)}</option>`
+              )
+              .join("")
+          : `<option value="${tr.source_index}">Pista #${tr.source_index + 1}</option>`;
+        const isCopy = tr.codec === "copy";
+        const isFlac = tr.codec === "flac";
+        return `
+          <tr data-audio-idx="${idx}">
+            <td><select class="compact-select" data-field="source_index">${srcOpts}</select></td>
+            <td>
+              <select class="compact-select" data-field="codec">
+                <option value="copy" ${tr.codec === "copy" ? "selected" : ""}>Passthru (Copiar)</option>
+                <option value="opus" ${tr.codec === "opus" ? "selected" : ""}>Opus</option>
+                <option value="aac" ${tr.codec === "aac" ? "selected" : ""}>AAC</option>
+                <option value="flac" ${tr.codec === "flac" ? "selected" : ""}>FLAC (Sin pérdida)</option>
+              </select>
+            </td>
+            <td>
+              <select class="compact-select" data-field="bitrate_kbps" ${isCopy || isFlac ? "disabled" : ""}>
+                ${[96, 128, 160, 192, 256, 320, 448, 512]
+                  .map((b) => `<option value="${b}" ${Number(tr.bitrate_kbps) === b ? "selected" : ""}>${b} kbps</option>`)
+                  .join("")}
+              </select>
+            </td>
+            <td>
+              <select class="compact-select" data-field="mixdown" ${isCopy ? "disabled" : ""}>
+                <option value="original" ${tr.mixdown === "original" ? "selected" : ""}>Original</option>
+                <option value="stereo" ${tr.mixdown === "stereo" ? "selected" : ""}>Estéreo (2.0)</option>
+                <option value="5.1" ${tr.mixdown === "5.1" ? "selected" : ""}>5.1 Surround</option>
+                <option value="mono" ${tr.mixdown === "mono" ? "selected" : ""}>Mono</option>
+              </select>
+            </td>
+            <td>
+              <select class="compact-select" data-field="sample_rate" ${isCopy ? "disabled" : ""}>
+                <option value="auto" ${!tr.sample_rate || tr.sample_rate === "auto" ? "selected" : ""}>Auto</option>
+                <option value="44100" ${String(tr.sample_rate) === "44100" ? "selected" : ""}>44.1 kHz</option>
+                <option value="48000" ${String(tr.sample_rate) === "48000" ? "selected" : ""}>48 kHz</option>
+              </select>
+            </td>
+            <td><input class="input-control" type="number" step="0.5" min="-20" max="20" data-field="gain_db" value="${Number(tr.gain_db || 0)}" ${isCopy ? "disabled" : ""}></td>
+            <td><input class="input-control" type="text" data-field="title" value="${escapeHtml(tr.title || "")}" placeholder="Opcional"></td>
+            <td><button class="btn-icon-del" type="button" data-remove-audio="${idx}" title="Quitar pista">✕</button></td>
+          </tr>
+        `;
+      })
+      .join("");
+    updateEncodeSummary();
+  }
+
+  function renderSubtitleTracks() {
+    const tbody = $("subtitle-tracks-body");
+    const srcSubs = state.source?.subtitle_tracks || [];
+    const list = state.subtitleTracks;
+
+    if (!list || !list.length) {
+      tbody.innerHTML =
+        '<tr><td colspan="6" class="empty-cell">Sin pistas de subtítulos agregadas.</td></tr>';
+      updateEncodeSummary();
+      return;
+    }
+
+    tbody.innerHTML = list
+      .map((sub, idx) => {
+        let sourceCell = "";
+        if (sub.source_type === "external") {
+          const fname = (sub.file_path || "").split(/[\\/]/).pop() || "externo.srt";
+          sourceCell = `<span class="pill pill-10bit">Externo</span> <code title="${escapeHtml(sub.file_path)}">${escapeHtml(fname)}</code>`;
+        } else {
+          const opts = srcSubs.length
+            ? srcSubs
+                .map(
+                  (s) =>
+                    `<option value="${s.sub_index}" ${s.sub_index === sub.source_index ? "selected" : ""}>#${s.sub_index + 1} ${escapeHtml(s.language.toUpperCase())} · ${escapeHtml(s.codec.toUpperCase())}${s.title ? ` (${escapeHtml(s.title)})` : ""}</option>`
+                )
+                .join("")
+            : `<option value="${sub.source_index}">Pista #${sub.source_index + 1}</option>`;
+          sourceCell = `<select class="compact-select" data-sub-field="source_index">${opts}</select>`;
+        }
+        return `
+          <tr data-sub-idx="${idx}">
+            <td>${sourceCell}</td>
+            <td><input class="input-control" style="width:70px" type="text" data-sub-field="language" value="${escapeHtml(sub.language || "")}" placeholder="spa"></td>
+            <td><input type="checkbox" data-sub-field="forced" ${sub.forced ? "checked" : ""}></td>
+            <td><input type="checkbox" data-sub-field="default" ${sub.default ? "checked" : ""}></td>
+            <td><input type="checkbox" data-sub-field="burn_in" ${sub.burn_in ? "checked" : ""}></td>
+            <td><button class="btn-icon-del" type="button" data-remove-sub="${idx}" title="Quitar subtítulo">✕</button></td>
+          </tr>
+        `;
+      })
+      .join("");
+    updateEncodeSummary();
+  }
+
+  function renderChapters() {
+    const tbody = $("chapters-body");
+    if (!state.chapters.length) {
+      tbody.innerHTML =
+        '<tr><td colspan="6" class="empty-cell">No hay capítulos. Pulsa «+ Agregar capítulo» o importa un archivo.</td></tr>';
+      updateEncodeSummary();
+      return;
+    }
+
+    tbody.innerHTML = state.chapters
+      .map((ch, idx) => {
+        const dur = Math.max(0, Number(ch.end_sec || 0) - Number(ch.start_sec || 0));
+        return `
+          <tr data-ch-idx="${idx}">
+            <td>${idx + 1}</td>
+            <td><input class="input-control" type="number" step="0.1" min="0" data-ch-field="start_sec" value="${Number(ch.start_sec || 0)}"></td>
+            <td><input class="input-control" type="number" step="0.1" min="0" data-ch-field="end_sec" value="${Number(ch.end_sec || 0)}"></td>
+            <td>${formatSec(dur)}</td>
+            <td><input class="input-control" type="text" data-ch-field="title" value="${escapeHtml(ch.title || `Capítulo ${idx + 1}`)}"></td>
+            <td><button class="btn-icon-del" type="button" data-remove-ch="${idx}" title="Eliminar capítulo">✕</button></td>
+          </tr>
+        `;
+      })
+      .join("");
+    updateEncodeSummary();
+  }
+
+  function populateChapterRangeSelects() {
+    const sStart = $("range-ch-start");
+    const sEnd = $("range-ch-end");
+    sStart.innerHTML = "";
+    sEnd.innerHTML = "";
+    if (!state.chapters.length) {
+      sStart.innerHTML = '<option value="0">—</option>';
+      sEnd.innerHTML = '<option value="0">—</option>';
+      return;
+    }
+    state.chapters.forEach((ch, idx) => {
+      const label = `${idx + 1}: ${ch.title || `Cap ${idx + 1}`}`;
+      const o1 = document.createElement("option");
+      o1.value = String(idx);
+      o1.textContent = label;
+      sStart.appendChild(o1);
+      const o2 = o1.cloneNode(true);
+      sEnd.appendChild(o2);
+    });
+    sStart.value = "0";
+    sEnd.value = String(state.chapters.length - 1);
+  }
+
+  function exportChaptersFfmetadata() {
+    if (!state.chapters.length) {
+      showToast("No hay capítulos para exportar.", "error");
+      return;
+    }
+    const lines = [";FFMETADATA1"];
+    state.chapters.forEach((ch, idx) => {
+      const startMs = Math.max(0, Math.round((Number(ch.start_sec) || 0) * 1000));
+      const endMs = Math.max(startMs + 1, Math.round((Number(ch.end_sec) || 0) * 1000));
+      lines.push("[CHAPTER]", "TIMEBASE=1/1000", `START=${startMs}`, `END=${endMs}`, `title=${ch.title || `Capítulo ${idx + 1}`}`);
+    });
+    const blob = new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${state.source?.stem || "iav1"}_chapters.ffmeta.txt`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    showToast("Capítulos exportados en formato FFMETADATA", "success");
+  }
+
+  // ---------- Encoding Options Collector & Presets ----------
   function selectedEngine() {
     const checked = document.querySelector('input[name="engine"]:checked');
     return checked ? checked.value : "iav1_neural";
+  }
+
+  function collectEncodeOptions() {
+    return {
+      container: $("opt-container").value,
+      web_optimized: $("opt-web-optimized").checked,
+      preserve_metadata: $("opt-preserve-metadata").checked,
+      hflip: $("opt-hflip").checked,
+      rotate: Number($("opt-rotate").value || 0),
+      crop_top: Number($("opt-crop-top").value || 0),
+      crop_bottom: Number($("opt-crop-bottom").value || 0),
+      crop_left: Number($("opt-crop-left").value || 0),
+      crop_right: Number($("opt-crop-right").value || 0),
+      resolution_limit: $("opt-res-limit").value,
+      scale_width: $("opt-scale-w").value ? Number($("opt-scale-w").value) : null,
+      scale_height: $("opt-scale-h").value ? Number($("opt-scale-h").value) : null,
+      keep_aspect: $("opt-keep-aspect").checked,
+      allow_upscale: $("opt-allow-upscale").checked,
+      pad_top: Number($("opt-pad-top").value || 0),
+      pad_bottom: Number($("opt-pad-bottom").value || 0),
+      pad_left: Number($("opt-pad-left").value || 0),
+      pad_right: Number($("opt-pad-right").value || 0),
+      pad_color: $("opt-pad-color").value,
+      deinterlace: $("opt-deinterlace").value,
+      denoise: $("opt-denoise").value,
+      sharpen: $("opt-sharpen").value,
+      deblock: $("opt-deblock").value,
+      colorspace: $("opt-colorspace").value,
+      grayscale: $("opt-grayscale").checked,
+      fps_mode: $("opt-fps-mode").value,
+      fps_pacing: $("opt-fps-pacing").value,
+      color_range: $("opt-color-range").value,
+      tune: $("opt-tune").value,
+      fast_decode: Number($("opt-fast-decode").value || 0),
+      encoder_profile: $("opt-profile").value,
+      encoder_level: $("opt-level").value,
+      extra_options: $("opt-extra-svt").value.trim(),
+      audio_tracks: state.audioTracks !== null ? state.audioTracks : null,
+      subtitle_tracks: state.subtitleTracks !== null ? state.subtitleTracks : null,
+      create_chapters: $("opt-create-chapters").checked,
+      chapters: state.chapters.length ? state.chapters : null,
+    };
+  }
+
+  function getRangePayload() {
+    const mode = $("range-mode").value;
+    if (mode === "chapters" && state.chapters.length) {
+      const iStart = Math.max(0, Number($("range-ch-start").value || 0));
+      const iEnd = Math.max(iStart, Number($("range-ch-end").value || iStart));
+      const chStart = state.chapters[iStart] || state.chapters[0];
+      const chEnd = state.chapters[iEnd] || chStart;
+      return {
+        range_mode: "chapters",
+        range_start: Number(chStart.start_sec || 0),
+        range_end: Number(chEnd.end_sec || chStart.start_sec || 0),
+      };
+    }
+    return {
+      range_mode: mode,
+      range_start: Number($("range-start").value || 0),
+      range_end: Number($("range-end").value || 15),
+    };
+  }
+
+  function buildFullEncodePayload() {
+    return {
+      input_path: state.source ? state.source.path : "",
+      output_path: $("output-path").value.trim(),
+      engine: selectedEngine(),
+      mode: $("encode-mode").value,
+      preset: Number($("encode-preset").value),
+      crf: Number($("encode-crf").value),
+      bitrate: Number($("encode-bitrate").value),
+      bit_depth: Number($("encode-bitdepth").value),
+      archival_12bit: $("encode-archival12").checked,
+      device: $("encode-device").value,
+      model_path: state.selectedModelPath || undefined,
+      ...getRangePayload(),
+      options: collectEncodeOptions(),
+    };
+  }
+
+  function applyConfigToUi(cfg) {
+    if (!cfg) return;
+    if (cfg.engine) {
+      const r = document.querySelector(`input[name="engine"][value="${cfg.engine}"]`);
+      if (r) {
+        r.checked = true;
+        document.querySelectorAll(".engine-option").forEach((opt) => {
+          opt.classList.toggle("active", opt.dataset.engine === cfg.engine);
+        });
+      }
+    }
+    if (cfg.mode) {
+      $("encode-mode").value = cfg.mode;
+      const isLive = cfg.mode === "live";
+      $("vod-crf-group").classList.toggle("hidden", isLive);
+      $("live-bitrate-group").classList.toggle("hidden", !isLive);
+    }
+    if (cfg.preset != null) {
+      $("encode-preset").value = String(cfg.preset);
+      $("encode-preset-val").textContent = `Preset ${cfg.preset}`;
+    }
+    if (cfg.crf != null) {
+      $("encode-crf").value = String(cfg.crf);
+      $("encode-crf-val").textContent = `CRF ${cfg.crf}`;
+    }
+    if (cfg.bitrate != null) $("encode-bitrate").value = String(cfg.bitrate);
+    if (cfg.bit_depth != null) $("encode-bitdepth").value = String(cfg.bit_depth);
+    if (cfg.device) $("encode-device").value = cfg.device;
+    if (cfg.archival_12bit != null) $("encode-archival12").checked = Boolean(cfg.archival_12bit);
+
+    if (cfg.range_mode) {
+      $("range-mode").value = cfg.range_mode;
+      updateRangeVisibility();
+    }
+    if (cfg.range_start != null) $("range-start").value = String(cfg.range_start);
+    if (cfg.range_end != null) $("range-end").value = String(cfg.range_end);
+
+    const o = cfg.options || {};
+    if (o.container) $("opt-container").value = o.container;
+    if (o.web_optimized != null) $("opt-web-optimized").checked = Boolean(o.web_optimized);
+    if (o.preserve_metadata != null) $("opt-preserve-metadata").checked = Boolean(o.preserve_metadata);
+    if (o.hflip != null) $("opt-hflip").checked = Boolean(o.hflip);
+    if (o.rotate != null) $("opt-rotate").value = String(o.rotate);
+    if (o.crop_top != null) $("opt-crop-top").value = String(o.crop_top);
+    if (o.crop_bottom != null) $("opt-crop-bottom").value = String(o.crop_bottom);
+    if (o.crop_left != null) $("opt-crop-left").value = String(o.crop_left);
+    if (o.crop_right != null) $("opt-crop-right").value = String(o.crop_right);
+    if (o.resolution_limit) $("opt-res-limit").value = o.resolution_limit;
+    $("opt-scale-w").value = o.scale_width ? String(o.scale_width) : "";
+    $("opt-scale-h").value = o.scale_height ? String(o.scale_height) : "";
+    if (o.keep_aspect != null) $("opt-keep-aspect").checked = Boolean(o.keep_aspect);
+    if (o.allow_upscale != null) $("opt-allow-upscale").checked = Boolean(o.allow_upscale);
+    if (o.pad_top != null) $("opt-pad-top").value = String(o.pad_top);
+    if (o.pad_bottom != null) $("opt-pad-bottom").value = String(o.pad_bottom);
+    if (o.pad_left != null) $("opt-pad-left").value = String(o.pad_left);
+    if (o.pad_right != null) $("opt-pad-right").value = String(o.pad_right);
+    if (o.pad_color) $("opt-pad-color").value = o.pad_color;
+    if (o.deinterlace) $("opt-deinterlace").value = o.deinterlace;
+    if (o.denoise) $("opt-denoise").value = o.denoise;
+    if (o.sharpen) $("opt-sharpen").value = o.sharpen;
+    if (o.deblock) $("opt-deblock").value = o.deblock;
+    if (o.colorspace) $("opt-colorspace").value = o.colorspace;
+    if (o.grayscale != null) $("opt-grayscale").checked = Boolean(o.grayscale);
+    if (o.fps_mode) $("opt-fps-mode").value = o.fps_mode;
+    if (o.fps_pacing) $("opt-fps-pacing").value = o.fps_pacing;
+    if (o.color_range) $("opt-color-range").value = o.color_range;
+    if (o.tune) $("opt-tune").value = o.tune;
+    if (o.fast_decode != null) $("opt-fast-decode").value = String(o.fast_decode);
+    if (o.encoder_profile) $("opt-profile").value = o.encoder_profile;
+    if (o.encoder_level) $("opt-level").value = o.encoder_level;
+    if (o.extra_options != null) $("opt-extra-svt").value = o.extra_options;
+    if (o.create_chapters != null) $("opt-create-chapters").checked = Boolean(o.create_chapters);
+
+    updateSuggestedOutput();
+    updateEncodeSummary();
+  }
+
+  async function loadPresets() {
+    try {
+      const data = await api("/api/presets");
+      state.presets = data.presets || [];
+      const sel = $("preset-select");
+      const prev = state.activePresetId || sel.value;
+      sel.innerHTML = "";
+      for (const p of state.presets) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = `${p.builtin ? "[IAV1] " : "[Usuario] "}${p.name}`;
+        sel.appendChild(opt);
+      }
+      if (prev && state.presets.some((p) => p.id === prev)) {
+        sel.value = prev;
+      }
+      state.activePresetId = sel.value;
+      updatePresetInfo();
+    } catch {
+      // ignore
+    }
+  }
+
+  function updatePresetInfo() {
+    const p = state.presets.find((x) => x.id === $("preset-select").value);
+    $("preset-desc-text").textContent = p ? p.description || "" : "";
+    $("btn-preset-delete").classList.toggle("hidden", !p || Boolean(p.builtin));
   }
 
   function updateSuggestedOutput() {
     if (!state.source) return;
     const eng = selectedEngine();
     const tag = eng === "svt_standard" ? "svtav1" : "iav1";
+    const ext = $("opt-container").value || "mkv";
     const full = state.source.path;
     const dot = full.lastIndexOf(".");
     const base = dot > 0 ? full.slice(0, dot) : full;
-    const outPath = `${base}_${tag}.mkv`;
+    const outPath = `${base}_${tag}.${ext}`;
     $("output-path").value = outPath;
     $("encode-preview-file").textContent = outPath.split(/[\\/]/).pop();
   }
@@ -385,14 +931,120 @@
     const preset = $("encode-preset").value;
     const bitDepth = $("encode-archival12").checked ? "12-bit" : `${$("encode-bitdepth").value}-bit`;
     const rate = mode === "vod" ? `CRF ${$("encode-crf").value}` : `${$("encode-bitrate").value} kbps CBR`;
+    const cont = ($("opt-container").value || "mkv").toUpperCase();
     const range =
       $("range-mode").value === "seconds"
         ? ` · ${$("range-start").value}s–${$("range-end").value}s`
+        : $("range-mode").value === "chapters"
+        ? " · Rango capítulos"
         : "";
-    $("encode-summary-text").textContent = `${engLabel} · ${mode.toUpperCase()} · Preset ${preset} · ${rate} · ${bitDepth}${range}`;
+    $("encode-summary-text").textContent = `${engLabel} · ${cont} · Preset ${preset} · ${rate} · ${bitDepth}${range}`;
+
+    // Dimensions & filters summary
+    const srcW = state.source?.width || 0;
+    const srcH = state.source?.height || 0;
+    const activeFilters = [];
+    if ($("opt-deinterlace").value !== "off") activeFilters.push($("opt-deinterlace").value);
+    if ($("opt-denoise").value !== "off") activeFilters.push($("opt-denoise").value);
+    if ($("opt-sharpen").value !== "off") activeFilters.push(`sharpen:${$("opt-sharpen").value}`);
+    if ($("opt-deblock").value !== "off") activeFilters.push(`deblock:${$("opt-deblock").value}`);
+    if ($("opt-grayscale").checked) activeFilters.push("grises");
+
+    let dimTxt = srcW && srcH ? `${srcW}×${srcH}` : "Original";
+    if ($("opt-res-limit").value !== "none") dimTxt += ` (máx ${$("opt-res-limit").value})`;
+    if ($("opt-scale-w").value || $("opt-scale-h").value) {
+      dimTxt = `${$("opt-scale-w").value || "auto"}×${$("opt-scale-h").value || "auto"}`;
+    }
+    $("dims-output-readout").textContent = dimTxt;
+    $("summary-dims-text").textContent = `${dimTxt} · ${activeFilters.length ? activeFilters.join(", ") : "Sin filtros"}`;
+
+    const aCount = state.audioTracks === null ? "Passthru" : `${state.audioTracks.length} pista(s)`;
+    const sCount = state.subtitleTracks === null ? "Passthru" : `${state.subtitleTracks.length} pista(s)`;
+    const chTxt = $("opt-create-chapters").checked ? `${state.chapters.length || "Sí"}` : "No";
+    $("summary-tracks-text").textContent = `Audio: ${aCount} · Subtítulos: ${sCount} · Capítulos: ${chTxt}`;
 
     const outVal = $("output-path").value.trim();
     $("encode-preview-file").textContent = outVal ? outVal.split(/[\\/]/).pop() : "—";
+  }
+
+  function updateRangeVisibility() {
+    const m = $("range-mode").value;
+    $("range-seconds-box").classList.toggle("hidden", m !== "seconds");
+    $("range-chapters-box").classList.toggle("hidden", m !== "chapters");
+    updateEncodeSummary();
+  }
+
+  // ---------- Queue Management ----------
+  async function loadQueue() {
+    try {
+      const data = await api("/api/queue");
+      state.queue = data.items || [];
+      renderQueue();
+    } catch {
+      // ignore
+    }
+  }
+
+  function renderQueue() {
+    const pendingCount = state.queue.filter((x) => x.status === "pending").length;
+    $("queue-count-badge").textContent = String(pendingCount);
+    const tbody = $("queue-table-body");
+    if (!state.queue.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty-cell">La cola está vacía.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = state.queue
+      .map(
+        (item, idx) => `
+        <tr data-q-id="${escapeHtml(item.id)}">
+          <td>${idx + 1}</td>
+          <td>
+            <strong>${escapeHtml(item.title)}</strong>
+            ${item.error ? `<div class="muted" style="color:var(--red)">${escapeHtml(item.error)}</div>` : ""}
+          </td>
+          <td><span class="pill queue-status-${escapeHtml(item.status)}">${escapeHtml(item.status)}</span></td>
+          <td>
+            <div class="inline-actions">
+              <button class="btn-secondary btn-xs" type="button" data-q-act="up" data-q-id="${escapeHtml(item.id)}" title="Subir">↑</button>
+              <button class="btn-secondary btn-xs" type="button" data-q-act="down" data-q-id="${escapeHtml(item.id)}" title="Bajar">↓</button>
+              <button class="btn-icon-del" type="button" data-q-act="remove" data-q-id="${escapeHtml(item.id)}" title="Eliminar">✕</button>
+            </div>
+          </td>
+        </tr>
+      `
+      )
+      .join("");
+  }
+
+  async function addCurrentToQueue() {
+    if (!state.source) {
+      showToast("Primero abre una fuente de video.", "error");
+      return;
+    }
+    const payload = buildFullEncodePayload();
+    if (!payload.output_path) {
+      showToast("Indica una ruta en «Guardar Como».", "error");
+      return;
+    }
+    try {
+      const res = await api("/api/queue/add", "POST", { payload });
+      state.queue = res.items || [];
+      renderQueue();
+      showToast("Trabajo agregado a la cola", "success");
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  }
+
+  async function startQueueProcessing() {
+    try {
+      await api("/api/queue/start", "POST", {});
+      $("dialog-queue").close();
+      showToast("Procesando cola de codificación...", "info");
+      startPolling();
+    } catch (err) {
+      showToast(err.message, "error");
+    }
   }
 
   // ---------- Samples & Video Selectors ----------
@@ -456,44 +1108,19 @@
   }
 
   // ---------- Encode & Benchmark Execution ----------
-  function getRangePayload() {
-    const mode = $("range-mode").value;
-    return {
-      range_mode: mode,
-      range_start: Number($("range-start").value || 0),
-      range_end: Number($("range-end").value || 15),
-    };
-  }
-
   async function startEncode() {
     if (!state.source) {
       showToast("Primero abre un video de origen.", "error");
       return;
     }
-    const outputPath = $("output-path").value.trim();
-    if (!outputPath) {
-      showToast("Indica una ruta de salida en «Guardar como».", "error");
+    const payload = buildFullEncodePayload();
+    if (!payload.output_path) {
+      showToast("Indica una ruta de salida en «Guardar Como».", "error");
       return;
     }
 
-    const payload = {
-      input_path: state.source.path,
-      output_path: outputPath,
-      engine: selectedEngine(),
-      mode: $("encode-mode").value,
-      preset: Number($("encode-preset").value),
-      crf: Number($("encode-crf").value),
-      bitrate: Number($("encode-bitrate").value),
-      bit_depth: Number($("encode-bitdepth").value),
-      archival_12bit: $("encode-archival12").checked,
-      device: $("encode-device").value,
-      model_path: state.selectedModelPath || undefined,
-      ...getRangePayload(),
-    };
-
     try {
       await api("/api/encode/start", "POST", payload);
-      $("log-details").open = true;
       showToast("Codificación iniciada", "info");
       startPolling();
     } catch (err) {
@@ -535,6 +1162,23 @@
       showToast("Deteniendo tarea...", "info");
     } catch (err) {
       showToast(err.message, "error");
+    }
+  }
+
+  async function handleWhenDoneAction(result) {
+    const action = $("when-done-select").value;
+    if (action === "open_folder" && result?.output_path) {
+      try {
+        await api("/api/open-folder", "POST", { path: result.output_path });
+      } catch {
+        // ignore
+      }
+    } else if (action === "notify") {
+      if ("Notification" in window && Notification.permission === "granted") {
+        new Notification("IAV1 Studio Pro", { body: "Codificación finalizada." });
+      } else {
+        showToast("✓ Codificación finalizada", "success");
+      }
     }
   }
 
@@ -584,13 +1228,20 @@
 
       if (state.lastJobStatus === "running" && !running) {
         stopPolling();
+        await loadQueue();
         if (st.status === "completed") {
           if (st.job_type === "benchmark" && st.result) {
             renderBenchmarkResults(st.result);
             await loadBenchmarkHistory();
             showToast("Benchmark completado con éxito", "success");
-          } else if (st.job_type === "encode" && st.result) {
-            showToast(`Codificación lista: ${st.result.output_name} (${st.result.size_mb} MB)`, "success");
+          } else if ((st.job_type === "encode" || st.job_type === "queue") && st.result) {
+            showToast(
+              st.job_type === "queue"
+                ? `Cola finalizada (${st.result.completed} OK)`
+                : `Codificación lista: ${st.result.output_name} (${st.result.size_mb} MB)`,
+              "success"
+            );
+            await handleWhenDoneAction(st.result);
           }
         } else if (st.status === "failed") {
           showToast(st.error || "La tarea falló.", "error");
@@ -658,14 +1309,13 @@
   function renderBenchmarkSvgChart(s) {
     const svg = $("bench-chart-svg");
     const metrics = [
-      { label: "SSIMULACRA2", std: s.std_ssimulacra2 || 0, iav1: s.iav1_ssimulacra2 || 0, unit: "" },
-      { label: "Bitrate (kbps)", std: s.std_bitrate_kbps || 0, iav1: s.iav1_bitrate_kbps || 0, unit: "k" },
-      { label: "Tamaño (MB)", std: s.std_size_mb || 0, iav1: s.iav1_size_mb || 0, unit: "MB" },
-      { label: "Tiempo (s)", std: s.std_time_sec || 0, iav1: s.iav1_time_sec || 0, unit: "s" },
+      { label: "SSIMULACRA2", std: s.std_ssimulacra2 || 0, iav1: s.iav1_ssimulacra2 || 0 },
+      { label: "Bitrate (kbps)", std: s.std_bitrate_kbps || 0, iav1: s.iav1_bitrate_kbps || 0 },
+      { label: "Tamaño (MB)", std: s.std_size_mb || 0, iav1: s.iav1_size_mb || 0 },
+      { label: "Tiempo (s)", std: s.std_time_sec || 0, iav1: s.iav1_time_sec || 0 },
     ];
 
     const width = 720;
-    const height = 220;
     const groupW = width / metrics.length;
     const maxBarH = 128;
     const baseY = 175;
@@ -802,12 +1452,10 @@
       viewport.setPointerCapture(e.pointerId);
       updateFromClientX(e.clientX);
     });
-
     viewport.addEventListener("pointermove", (e) => {
       if (!draggingWipe) return;
       updateFromClientX(e.clientX);
     });
-
     viewport.addEventListener("pointerup", () => {
       draggingWipe = false;
     });
@@ -816,7 +1464,6 @@
       state.wipePct = Number(e.target.value);
       applyCompareTransform();
     });
-
     $("wipe-handle").addEventListener("keydown", (e) => {
       if (e.key === "ArrowLeft") {
         state.wipePct = Math.max(0, state.wipePct - 2);
@@ -846,8 +1493,9 @@
     document.querySelectorAll(".tab-btn").forEach((btn) => {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
     });
-
-    $("btn-quick-benchmark").addEventListener("click", () => switchTab("benchmark"));
+    document.querySelectorAll(".subtab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => switchSubtab(btn.dataset.subtab));
+    });
 
     $("btn-open-video").addEventListener("click", async () => {
       try {
@@ -858,6 +1506,309 @@
       }
     });
 
+    $("btn-add-queue").addEventListener("click", addCurrentToQueue);
+    $("btn-start-encode").addEventListener("click", startEncode);
+    $("btn-stop-job").addEventListener("click", stopActiveJob);
+
+    $("btn-open-queue").addEventListener("click", async () => {
+      await loadQueue();
+      $("dialog-queue").showModal();
+    });
+
+    $("btn-open-preview").addEventListener("click", () => {
+      switchTab("encode");
+      switchSubtab("summary");
+      if (!state.previewFrames.length && state.source) {
+        loadPreviewFrames();
+      }
+    });
+
+    $("btn-open-activity").addEventListener("click", () => {
+      $("dialog-activity").showModal();
+    });
+
+    $("btn-copy-log").addEventListener("click", () => {
+      copyTextToClipboard($("job-log-output").textContent, "Registro CLI copiado");
+    });
+
+    // Preview nav
+    $("btn-prev-frame").addEventListener("click", () => {
+      state.previewIndex = Math.max(0, state.previewIndex - 1);
+      renderPreviewFrame();
+    });
+    $("btn-next-frame").addEventListener("click", () => {
+      state.previewIndex = Math.min(state.previewFrames.length - 1, state.previewIndex + 1);
+      renderPreviewFrame();
+    });
+    $("btn-refresh-preview").addEventListener("click", loadPreviewFrames);
+    $("btn-auto-crop").addEventListener("click", runAutoCrop);
+
+    // Presets
+    $("preset-select").addEventListener("change", () => {
+      state.activePresetId = $("preset-select").value;
+      updatePresetInfo();
+      const p = state.presets.find((x) => x.id === state.activePresetId);
+      if (p) applyConfigToUi(p.config);
+    });
+    $("btn-preset-reload").addEventListener("click", () => {
+      const p = state.presets.find((x) => x.id === $("preset-select").value);
+      if (p) {
+        applyConfigToUi(p.config);
+        showToast(`Preajuste recargado: ${p.name}`, "info");
+      }
+    });
+    $("btn-preset-save").addEventListener("click", () => {
+      $("new-preset-name").value = "";
+      $("new-preset-desc").value = "";
+      $("dialog-save-preset").showModal();
+    });
+    $("btn-cancel-preset").addEventListener("click", () => $("dialog-save-preset").close());
+    $("save-preset-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = $("new-preset-name").value.trim();
+      const desc = $("new-preset-desc").value.trim();
+      if (!name) return;
+      try {
+        const cfg = buildFullEncodePayload();
+        delete cfg.input_path;
+        delete cfg.output_path;
+        const res = await api("/api/presets/save", "POST", { name, description: desc, config: cfg });
+        state.activePresetId = res.preset?.id || "";
+        await loadPresets();
+        $("dialog-save-preset").close();
+        showToast(`Preajuste guardado: ${name}`, "success");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+    $("btn-preset-delete").addEventListener("click", async () => {
+      const id = $("preset-select").value;
+      if (!id) return;
+      try {
+        await api("/api/presets/delete", "POST", { id });
+        state.activePresetId = "";
+        await loadPresets();
+        showToast("Preajuste eliminado", "info");
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    // Queue modal actions
+    $("btn-queue-start").addEventListener("click", startQueueProcessing);
+    $("btn-queue-clear-done").addEventListener("click", async () => {
+      const res = await api("/api/queue/clear", "POST", { mode: "completed" });
+      state.queue = res.items || [];
+      renderQueue();
+    });
+    $("btn-queue-clear-all").addEventListener("click", async () => {
+      const res = await api("/api/queue/clear", "POST", { mode: "all" });
+      state.queue = res.items || [];
+      renderQueue();
+    });
+    $("queue-table-body").addEventListener("click", async (e) => {
+      const btn = e.target.closest("button[data-q-act]");
+      if (!btn) return;
+      const act = btn.dataset.qAct;
+      const id = btn.dataset.qId;
+      try {
+        if (act === "remove") {
+          const res = await api("/api/queue/remove", "POST", { id });
+          state.queue = res.items || [];
+        } else if (act === "up" || act === "down") {
+          const res = await api("/api/queue/reorder", "POST", { id, direction: act });
+          state.queue = res.items || [];
+        }
+        renderQueue();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+
+    // Audio table actions
+    $("btn-audio-add").addEventListener("click", () => {
+      if (state.audioTracks === null) state.audioTracks = [];
+      state.audioTracks.push({
+        source_index: 0,
+        codec: "copy",
+        bitrate_kbps: 192,
+        mixdown: "original",
+        sample_rate: "auto",
+        gain_db: 0,
+        language: "",
+        title: "",
+      });
+      renderAudioTracks();
+    });
+    $("btn-audio-reset").addEventListener("click", () => {
+      const src = state.source?.audio_tracks || [];
+      state.audioTracks = src.map((t) => ({
+        source_index: t.audio_index,
+        codec: "copy",
+        bitrate_kbps: t.bitrate_kbps || 192,
+        mixdown: "original",
+        sample_rate: "auto",
+        gain_db: 0,
+        language: t.language || "",
+        title: t.title || "",
+      }));
+      renderAudioTracks();
+    });
+    $("btn-audio-clear").addEventListener("click", () => {
+      state.audioTracks = [];
+      renderAudioTracks();
+    });
+    $("audio-tracks-body").addEventListener("change", (e) => {
+      const tr = e.target.closest("tr[data-audio-idx]");
+      if (!tr || !state.audioTracks) return;
+      const idx = Number(tr.dataset.audioIdx);
+      const field = e.target.dataset.field;
+      if (!field) return;
+      const item = state.audioTracks[idx];
+      if (!item) return;
+      if (field === "source_index" || field === "bitrate_kbps") {
+        item[field] = Number(e.target.value);
+      } else if (field === "gain_db") {
+        item[field] = Number(e.target.value || 0);
+      } else {
+        item[field] = e.target.value;
+      }
+      if (field === "codec") renderAudioTracks();
+      else updateEncodeSummary();
+    });
+    $("audio-tracks-body").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-remove-audio]");
+      if (!btn || !state.audioTracks) return;
+      state.audioTracks.splice(Number(btn.dataset.removeAudio), 1);
+      renderAudioTracks();
+    });
+
+    // Subtitles table actions
+    $("btn-sub-add").addEventListener("click", () => {
+      if (state.subtitleTracks === null) state.subtitleTracks = [];
+      state.subtitleTracks.push({
+        source_type: "embedded",
+        source_index: 0,
+        file_path: "",
+        forced: false,
+        default: false,
+        burn_in: false,
+        language: "",
+        title: "",
+      });
+      renderSubtitleTracks();
+    });
+    $("btn-sub-import").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/pick-file", "POST", { mode: "subtitle" });
+        if (res.path) {
+          if (state.subtitleTracks === null) state.subtitleTracks = [];
+          state.subtitleTracks.push({
+            source_type: "external",
+            source_index: 0,
+            file_path: res.path,
+            forced: false,
+            default: false,
+            burn_in: false,
+            language: "spa",
+            title: "",
+          });
+          renderSubtitleTracks();
+          showToast("Subtítulo externo agregado", "success");
+        }
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    });
+    $("btn-sub-clear").addEventListener("click", () => {
+      state.subtitleTracks = [];
+      renderSubtitleTracks();
+    });
+    $("subtitle-tracks-body").addEventListener("change", (e) => {
+      const tr = e.target.closest("tr[data-sub-idx]");
+      if (!tr || !state.subtitleTracks) return;
+      const idx = Number(tr.dataset.subIdx);
+      const field = e.target.dataset.subField;
+      const item = state.subtitleTracks[idx];
+      if (!item || !field) return;
+      if (e.target.type === "checkbox") {
+        item[field] = e.target.checked;
+      } else if (field === "source_index") {
+        item[field] = Number(e.target.value);
+      } else {
+        item[field] = e.target.value;
+      }
+      updateEncodeSummary();
+    });
+    $("subtitle-tracks-body").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-remove-sub]");
+      if (!btn || !state.subtitleTracks) return;
+      state.subtitleTracks.splice(Number(btn.dataset.removeSub), 1);
+      renderSubtitleTracks();
+    });
+
+    // Chapters actions
+    $("btn-ch-add").addEventListener("click", () => {
+      const prev = state.chapters[state.chapters.length - 1];
+      const start = prev ? Number(prev.end_sec || 0) : 0;
+      const end = Math.max(start + 60, Number(state.source?.duration_sec || start + 60));
+      state.chapters.push({
+        index: state.chapters.length + 1,
+        start_sec: start,
+        end_sec: Math.round(end * 10) / 10,
+        title: `Capítulo ${state.chapters.length + 1}`,
+      });
+      renderChapters();
+      populateChapterRangeSelects();
+    });
+    $("btn-ch-export").addEventListener("click", exportChaptersFfmetadata);
+    $("btn-ch-import").addEventListener("click", () => $("chapters-file-input").click());
+    $("chapters-file-input").addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (!Array.isArray(parsed)) throw new Error("El JSON debe ser una lista de capítulos.");
+        state.chapters = parsed.map((c, idx) => ({
+          index: idx + 1,
+          start_sec: Number(c.start_sec || 0),
+          end_sec: Number(c.end_sec || 0),
+          title: String(c.title || `Capítulo ${idx + 1}`),
+        }));
+        renderChapters();
+        populateChapterRangeSelects();
+        showToast(`${state.chapters.length} capítulos importados`, "success");
+      } catch (err) {
+        showToast(`Error importando capítulos: ${err.message}`, "error");
+      } finally {
+        e.target.value = "";
+      }
+    });
+    $("chapters-body").addEventListener("change", (e) => {
+      const tr = e.target.closest("tr[data-ch-idx]");
+      if (!tr) return;
+      const idx = Number(tr.dataset.chIdx);
+      const field = e.target.dataset.chField;
+      const item = state.chapters[idx];
+      if (!item || !field) return;
+      item[field] = field === "title" ? e.target.value : Number(e.target.value || 0);
+      renderChapters();
+      populateChapterRangeSelects();
+    });
+    $("chapters-body").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-remove-ch]");
+      if (!btn) return;
+      state.chapters.splice(Number(btn.dataset.removeCh), 1);
+      renderChapters();
+      populateChapterRangeSelects();
+    });
+
+    // Output path & container sync
+    $("opt-container").addEventListener("change", () => {
+      updateSuggestedOutput();
+      updateEncodeSummary();
+    });
     $("btn-browse-output").addEventListener("click", async () => {
       try {
         const cur = $("output-path").value.trim();
@@ -872,6 +1823,61 @@
       }
     });
 
+    // Range & video controls
+    $("range-mode").addEventListener("change", updateRangeVisibility);
+    $("range-start").addEventListener("input", updateEncodeSummary);
+    $("range-end").addEventListener("input", updateEncodeSummary);
+    $("range-ch-start").addEventListener("change", updateEncodeSummary);
+    $("range-ch-end").addEventListener("change", updateEncodeSummary);
+
+    document.querySelectorAll('input[name="engine"]').forEach((radio) => {
+      radio.addEventListener("change", () => {
+        document.querySelectorAll(".engine-option").forEach((opt) => {
+          opt.classList.toggle("active", opt.dataset.engine === selectedEngine());
+        });
+        updateSuggestedOutput();
+        updateEncodeSummary();
+      });
+    });
+
+    $("encode-mode").addEventListener("change", () => {
+      const isLive = $("encode-mode").value === "live";
+      $("vod-crf-group").classList.toggle("hidden", isLive);
+      $("live-bitrate-group").classList.toggle("hidden", !isLive);
+      $("encode-preset").value = isLive ? "9" : "6";
+      $("encode-preset-val").textContent = `Preset ${$("encode-preset").value}`;
+      updateEncodeSummary();
+    });
+
+    $("encode-preset").addEventListener("input", (e) => {
+      $("encode-preset-val").textContent = `Preset ${e.target.value}`;
+      updateEncodeSummary();
+    });
+    $("encode-crf").addEventListener("input", (e) => {
+      $("encode-crf-val").textContent = `CRF ${e.target.value}`;
+      updateEncodeSummary();
+    });
+
+    [
+      "encode-bitrate",
+      "encode-bitdepth",
+      "encode-archival12",
+      "output-path",
+      "opt-res-limit",
+      "opt-scale-w",
+      "opt-scale-h",
+      "opt-deinterlace",
+      "opt-denoise",
+      "opt-sharpen",
+      "opt-deblock",
+      "opt-grayscale",
+      "opt-create-chapters",
+    ].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener("change", updateEncodeSummary);
+    });
+
+    // Benchmark & Compare bindings (100% preserved)
     $("btn-bench-browse").addEventListener("click", async () => {
       try {
         const res = await api("/api/pick-file", "POST", { mode: "open", title: "Elegir video para Benchmark" });
@@ -900,9 +1906,6 @@
 
     $("btn-pick-a").addEventListener("click", () => pickCompareVideo("compare-video-a", "Elegir Video A"));
     $("btn-pick-b").addEventListener("click", () => pickCompareVideo("compare-video-b", "Elegir Video B"));
-
-    $("btn-start-encode").addEventListener("click", startEncode);
-    $("btn-stop-job").addEventListener("click", stopActiveJob);
     $("btn-run-benchmark").addEventListener("click", startBenchmark);
     $("btn-extract-frame").addEventListener("click", extractCompareFrames);
 
@@ -921,47 +1924,6 @@
       if (iav1V) $("compare-video-b").value = iav1V.path;
       switchTab("compare");
     });
-
-    $("range-mode").addEventListener("change", () => {
-      $("range-seconds-box").classList.toggle("hidden", $("range-mode").value !== "seconds");
-      updateEncodeSummary();
-    });
-    $("range-start").addEventListener("input", updateEncodeSummary);
-    $("range-end").addEventListener("input", updateEncodeSummary);
-
-    document.querySelectorAll('input[name="engine"]').forEach((radio) => {
-      radio.addEventListener("change", () => {
-        document.querySelectorAll(".engine-option").forEach((opt) => {
-          opt.classList.toggle("active", opt.dataset.engine === selectedEngine());
-        });
-        updateSuggestedOutput();
-        updateEncodeSummary();
-      });
-    });
-
-    $("encode-mode").addEventListener("change", () => {
-      const isLive = $("encode-mode").value === "live";
-      $("vod-crf-group").classList.toggle("hidden", isLive);
-      $("live-bitrate-group").classList.toggle("hidden", !isLive);
-      $("encode-preset").value = isLive ? "9" : "6";
-      $("encode-preset-val").textContent = `Preset ${$("encode-preset").value}`;
-      updateEncodeSummary();
-    });
-
-    $("encode-preset").addEventListener("input", (e) => {
-      $("encode-preset-val").textContent = `Preset ${e.target.value}`;
-      updateEncodeSummary();
-    });
-
-    $("encode-crf").addEventListener("input", (e) => {
-      $("encode-crf-val").textContent = `CRF ${e.target.value}`;
-      updateEncodeSummary();
-    });
-
-    $("encode-bitrate").addEventListener("input", updateEncodeSummary);
-    $("encode-bitdepth").addEventListener("change", updateEncodeSummary);
-    $("encode-archival12").addEventListener("change", updateEncodeSummary);
-    $("output-path").addEventListener("input", updateEncodeSummary);
 
     $("bench-history-body").addEventListener("click", async (e) => {
       const delBtn = e.target.closest("[data-del]");
@@ -982,20 +1944,18 @@
       }
     });
 
+    // Models & Releases bindings (100% preserved)
     $("active-model-select").addEventListener("change", updateSelectedModelFromSelect);
     $("package-model-form").addEventListener("submit", handlePackageModelSubmit);
     $("pkg-version").addEventListener("input", (e) => e.target.setCustomValidity(""));
     $("pkg-codename").addEventListener("input", (e) => e.target.setCustomValidity(""));
-
     $("btn-copy-latest-notes").addEventListener("click", () => {
       copyTextToClipboard(state.lastPackagedNotes, "Notas Markdown copiadas para GitHub");
     });
-
     $("btn-refresh-models").addEventListener("click", async () => {
       await loadModelsCatalog();
       showToast("Catálogo de modelos actualizado", "info");
     });
-
     $("btn-open-releases-dir").addEventListener("click", async () => {
       try {
         await api("/api/models/open-releases-dir", "POST", {});
@@ -1004,7 +1964,6 @@
         showToast(err.message, "error");
       }
     });
-
     $("models-releases-list").addEventListener("click", async (e) => {
       const btn = e.target.closest("button[data-action]");
       if (!btn) return;
@@ -1030,13 +1989,20 @@
     });
 
     bindWipeInteractions();
+    setupDialogFallbacks();
   }
 
   // ---------- Init ----------
   async function init() {
     bindEvents();
     updateEncodeSummary();
-    await Promise.all([loadModelsCatalog(), loadSamples(), loadBenchmarkHistory()]);
+    await Promise.all([
+      loadModelsCatalog(),
+      loadSamples(),
+      loadBenchmarkHistory(),
+      loadPresets(),
+      loadQueue(),
+    ]);
     await pollJobStatus();
     if (state.lastJobStatus === "running") {
       startPolling();

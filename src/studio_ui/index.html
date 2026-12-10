@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>IAV1 Studio — YayanOG</title>
+  <title>IAV1 Studio Pro — YayanOG</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -11,33 +11,48 @@
     <!-- BARRA SUPERIOR ESTILO HANDBRAKE -->
     <header class="toolbar" role="banner">
       <div class="toolbar-left">
-        <div class="brand" aria-label="IAV1 Studio">
+        <div class="brand" aria-label="IAV1 Studio Pro">
           <span class="brand-mark" aria-hidden="true">IA</span>
           <div class="brand-text">
-            <strong>IAV1 Studio</strong>
+            <strong>IAV1 Studio Pro</strong>
             <small>Exclusivo AV1 Neural · YayanOG</small>
           </div>
         </div>
 
         <div class="toolbar-actions">
-          <button id="btn-open-video" class="tool-btn tool-btn-primary" type="button">
+          <button id="btn-open-video" class="tool-btn tool-btn-primary" type="button" title="Abrir archivo de video origen">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-            <span>Abrir Video</span>
+            <span>Abrir fuente</span>
           </button>
 
-          <button id="btn-start-encode" class="tool-btn tool-btn-start" type="button" disabled>
+          <button id="btn-add-queue" class="tool-btn" type="button" disabled title="Agregar configuración actual a la cola">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <span>Agregar a la cola</span>
+          </button>
+
+          <button id="btn-start-encode" class="tool-btn tool-btn-start" type="button" disabled title="Iniciar codificación ahora">
             <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor"/></svg>
             <span>Iniciar Codificación</span>
           </button>
 
-          <button id="btn-stop-job" class="tool-btn tool-btn-stop" type="button" disabled>
+          <button id="btn-stop-job" class="tool-btn tool-btn-stop" type="button" disabled title="Detener proceso activo">
             <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>
             <span>Detener</span>
           </button>
 
-          <button id="btn-quick-benchmark" class="tool-btn tool-btn-accent" type="button">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19h16M7 16V9m5 7V5m5 11v-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-            <span>Benchmark AV1 vs IAV1</span>
+          <button id="btn-open-queue" class="tool-btn" type="button" title="Ver y gestionar cola de trabajos">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+            <span>Cola (<span id="queue-count-badge">0</span>)</span>
+          </button>
+
+          <button id="btn-open-preview" class="tool-btn" type="button" disabled title="Extraer 10 fotogramas de previsualización">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="10" r="1.5" fill="currentColor"/><path d="M21 15l-5-4-4 3-3-2-6 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+            <span>Previsualizar</span>
+          </button>
+
+          <button id="btn-open-activity" class="tool-btn" type="button" title="Abrir Registro de Actividad CLI">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v12H4z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7 10l3 2-3 2M12 14h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Registro de Actividad</span>
           </button>
         </div>
       </div>
@@ -45,7 +60,7 @@
       <div class="toolbar-right">
         <div id="model-badge" class="model-selector-wrap model-loading" title="Modelo neuronal activo">
           <span class="status-dot" aria-hidden="true"></span>
-          <label class="model-select-label" for="active-model-select">Modelo:</label>
+          <label class="model-select-label" for="active-model-select">Modelo IA:</label>
           <select id="active-model-select" class="model-select" aria-label="Modelo activo de IAV1">
             <option value="">Cargando modelos...</option>
           </select>
@@ -53,35 +68,56 @@
       </div>
     </header>
 
-    <!-- FRANJA DE ORIGEN (SOURCE) -->
-    <section class="source-strip" aria-label="Origen del video">
-      <div class="source-main">
-        <span class="strip-label">Origen:</span>
-        <span id="source-filename" class="source-name placeholder">Ningún video abierto — pulsa «Abrir Video» o elige un clip</span>
-        <div id="source-pills" class="meta-pills" aria-live="polite"></div>
+    <!-- FRANJA DE ORIGEN Y PREAJUSTE -->
+    <section class="source-strip" aria-label="Origen y preajuste">
+      <div class="source-row-top">
+        <div class="source-main">
+          <span class="strip-label">Origen:</span>
+          <span id="source-filename" class="source-name placeholder">Ningún video abierto — pulsa «Abrir fuente»</span>
+          <div id="source-pills" class="meta-pills" aria-live="polite"></div>
+        </div>
+
+        <div class="source-range">
+          <label class="range-label" for="range-mode">Rango:</label>
+          <select id="range-mode" class="compact-select">
+            <option value="full" selected>Todo</option>
+            <option value="seconds">Segundos</option>
+            <option value="chapters">Capítulos</option>
+          </select>
+          <div id="range-seconds-box" class="range-seconds hidden">
+            <span>De</span>
+            <input id="range-start" type="number" min="0" step="0.5" value="0" aria-label="Segundo inicial">
+            <span>a</span>
+            <input id="range-end" type="number" min="1" step="0.5" value="15" aria-label="Segundo final">
+            <span>s</span>
+          </div>
+          <div id="range-chapters-box" class="range-seconds hidden">
+            <span>De</span>
+            <select id="range-ch-start" class="compact-select" aria-label="Capítulo inicial"></select>
+            <span>a</span>
+            <select id="range-ch-end" class="compact-select" aria-label="Capítulo final"></select>
+          </div>
+        </div>
       </div>
 
-      <div class="source-range">
-        <label class="range-label" for="range-mode">Rango:</label>
-        <select id="range-mode" class="compact-select">
-          <option value="full" selected>Todo el video</option>
-          <option value="seconds">Segundos</option>
-        </select>
-        <div id="range-seconds-box" class="range-seconds hidden">
-          <span>De</span>
-          <input id="range-start" type="number" min="0" step="0.5" value="0" aria-label="Segundo inicial">
-          <span>a</span>
-          <input id="range-end" type="number" min="1" step="0.5" value="15" aria-label="Segundo final">
-          <span>s</span>
+      <div class="preset-row">
+        <div class="preset-left">
+          <label class="strip-label" for="preset-select">Preajuste:</label>
+          <select id="preset-select" class="compact-select preset-select" aria-label="Preajuste de codificación IAV1"></select>
+          <button id="btn-preset-reload" class="btn-secondary btn-xs" type="button" title="Recargar valores del preajuste seleccionado">Recargar</button>
+          <button id="btn-preset-save" class="btn-secondary btn-xs" type="button" title="Guardar configuración actual como nuevo preajuste">Guardar nuevo preajuste</button>
+          <button id="btn-preset-delete" class="btn-secondary btn-xs hidden" type="button" title="Eliminar preajuste personalizado">Eliminar</button>
         </div>
+        <span id="preset-desc-text" class="preset-desc">Preajuste de fábrica IAV1</span>
       </div>
     </section>
 
-    <!-- PESTAÑAS CENTRALES -->
-    <nav class="tabs-bar" role="tablist" aria-label="Secciones de IAV1 Studio">
+    <!-- PESTAÑAS PRINCIPALES -->
+    <nav class="tabs-bar" role="tablist" aria-label="Secciones principales de IAV1 Studio">
       <button class="tab-btn active" role="tab" aria-selected="true" data-tab="encode" id="tab-btn-encode" type="button">
-        Codificar
+        Codificación
       </button>
+      <span class="tabs-divider" aria-hidden="true"></span>
       <button class="tab-btn" role="tab" aria-selected="false" data-tab="benchmark" id="tab-btn-benchmark" type="button">
         Benchmark (AV1 vs IAV1)
       </button>
@@ -95,127 +131,579 @@
 
     <!-- CONTENIDO PRINCIPAL -->
     <main class="workspace">
-      <!-- TAB 1: CODIFICAR -->
+      <!-- TAB 1: CODIFICACIÓN (7 SUB-PESTAÑAS ESTILO HANDBRAKE) -->
       <section id="panel-encode" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-encode">
-        <div class="grid-two">
-          <!-- Tarjeta Motor y Perfil -->
-          <div class="card">
-            <h2 class="card-title">Motor y Perfil IAV1</h2>
+        <div class="subtabs-bar" role="tablist" aria-label="Ajustes de codificación">
+          <button class="subtab-btn active" role="tab" aria-selected="true" data-subtab="summary" id="subtab-btn-summary" type="button">Resumen</button>
+          <button class="subtab-btn" role="tab" aria-selected="false" data-subtab="dimensions" id="subtab-btn-dimensions" type="button">Dimensiones</button>
+          <button class="subtab-btn" role="tab" aria-selected="false" data-subtab="filters" id="subtab-btn-filters" type="button">Filtros</button>
+          <button class="subtab-btn" role="tab" aria-selected="false" data-subtab="video" id="subtab-btn-video" type="button">Video</button>
+          <button class="subtab-btn" role="tab" aria-selected="false" data-subtab="audio" id="subtab-btn-audio" type="button">Audio</button>
+          <button class="subtab-btn" role="tab" aria-selected="false" data-subtab="subtitles" id="subtab-btn-subtitles" type="button">Subtítulos</button>
+          <button class="subtab-btn" role="tab" aria-selected="false" data-subtab="chapters" id="subtab-btn-chapters" type="button">Capítulos</button>
+        </div>
 
-            <div class="field-group">
-              <span class="field-label">Motor de Codificación</span>
-              <div class="engine-selector" role="radiogroup" aria-label="Motor de codificación">
-                <label class="engine-option active" data-engine="iav1_neural">
-                  <input type="radio" name="engine" value="iav1_neural" checked>
-                  <div class="engine-body">
-                    <strong>IAV1 Neural (ONNX)</strong>
-                    <small>Mapa perceptual Delta-QP + SVT-AV1-PSY</small>
-                  </div>
-                </label>
-                <label class="engine-option" data-engine="svt_standard">
-                  <input type="radio" name="engine" value="svt_standard">
-                  <div class="engine-body">
-                    <strong>SVT-AV1 Estándar</strong>
-                    <small>Referencia base sin ROI ni tuning PSY</small>
-                  </div>
-                </label>
+        <!-- SUB-TAB 1: RESUMEN -->
+        <div id="subpanel-summary" class="subtab-panel active" role="tabpanel" aria-labelledby="subtab-btn-summary">
+          <div class="summary-grid">
+            <div class="card">
+              <h2 class="card-title">Formato y Contenedor</h2>
+
+              <div class="form-row-two">
+                <div class="field-group">
+                  <label class="field-label" for="opt-container">Contenedor</label>
+                  <select id="opt-container" class="input-control">
+                    <option value="mkv" selected>MKV (Recomendado AV1 + FLAC + Subs)</option>
+                    <option value="mp4">MP4 (Compatible Web / Móvil)</option>
+                    <option value="webm">WebM (AV1 + Opus)</option>
+                  </select>
+                </div>
+
+                <div class="field-group checkbox-stack">
+                  <label class="checkbox-label" for="opt-web-optimized">
+                    <input id="opt-web-optimized" type="checkbox">
+                    <span>Optimizar para Web (MP4 faststart)</span>
+                  </label>
+                  <label class="checkbox-label" for="opt-preserve-metadata">
+                    <input id="opt-preserve-metadata" type="checkbox" checked>
+                    <span>Preservar metadatos de origen</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="summary-box">
+                <div class="summary-row">
+                  <span>Motor y Video:</span>
+                  <strong id="encode-summary-text">IAV1 Neural · VOD · Preset 6 · CRF 26 · 10-bit</strong>
+                </div>
+                <div class="summary-row">
+                  <span>Dimensiones / Filtros:</span>
+                  <strong id="summary-dims-text">Original · Sin filtros</strong>
+                </div>
+                <div class="summary-row">
+                  <span>Pistas:</span>
+                  <strong id="summary-tracks-text">Audio: Passthru · Subtítulos: Passthru · Capítulos: Sí</strong>
+                </div>
+                <div class="summary-row">
+                  <span>Archivo resultante:</span>
+                  <code id="encode-preview-file">—</code>
+                </div>
               </div>
             </div>
 
-            <div class="form-row-two">
-              <div class="field-group">
-                <label class="field-label" for="encode-mode">Modo</label>
-                <select id="encode-mode" class="input-control">
-                  <option value="vod" selected>VOD (Calidad / CRF)</option>
-                  <option value="live">Live (Streaming / CBR)</option>
-                </select>
+            <!-- Visor Previsualizar Origen (1 de 10) -->
+            <div class="card preview-card">
+              <div class="card-header-row">
+                <h2 class="card-title">Previsualizar Origen</h2>
+                <div class="preview-nav">
+                  <button id="btn-prev-frame" class="btn-secondary btn-xs" type="button" disabled aria-label="Fotograma anterior">‹</button>
+                  <span id="preview-counter" class="preview-counter">0 de 10</span>
+                  <button id="btn-next-frame" class="btn-secondary btn-xs" type="button" disabled aria-label="Fotograma siguiente">›</button>
+                  <button id="btn-refresh-preview" class="btn-secondary btn-xs" type="button" disabled>Cargar 10 fotogramas</button>
+                </div>
               </div>
 
-              <div class="field-group">
-                <label class="field-label" for="encode-bitdepth">Profundidad de Color</label>
-                <select id="encode-bitdepth" class="input-control">
-                  <option value="10" selected>10-bit (Recomendado)</option>
-                  <option value="8">8-bit</option>
-                </select>
-              </div>
-            </div>
-
-            <div class="form-row-two">
-              <div class="field-group">
-                <label class="field-label" for="encode-device">Dispositivo Analizador IA</label>
-                <select id="encode-device" class="input-control">
-                  <option value="auto" selected>Auto (GPU si disponible)</option>
-                  <option value="cuda">CUDA (GPU NVIDIA)</option>
-                  <option value="cpu">CPU</option>
-                </select>
-              </div>
-
-              <div class="field-group checkbox-align">
-                <label class="checkbox-label" for="encode-archival12">
-                  <input id="encode-archival12" type="checkbox">
-                  <span>12-bit Archivo (libaom-av1)</span>
-                </label>
-              </div>
-            </div>
-          </div>
-
-          <!-- Tarjeta Calidad y Preset -->
-          <div class="card">
-            <h2 class="card-title">Calidad y Velocidad</h2>
-
-            <div class="field-group">
-              <div class="slider-header">
-                <label class="field-label" for="encode-preset">Preset SVT-AV1</label>
-                <span id="encode-preset-val" class="value-badge">Preset 6</span>
-              </div>
-              <input id="encode-preset" type="range" min="-1" max="13" step="1" value="6">
-              <div class="slider-hints">
-                <span>← Mayor calidad (lento)</span>
-                <span>Equilibrado (6)</span>
-                <span>Más rápido →</span>
-              </div>
-            </div>
-
-            <div id="vod-crf-group" class="field-group">
-              <div class="slider-header">
-                <label class="field-label" for="encode-crf">Calidad Constante (CRF)</label>
-                <span id="encode-crf-val" class="value-badge">CRF 26</span>
-              </div>
-              <input id="encode-crf" type="range" min="1" max="70" step="1" value="26">
-              <div class="slider-hints">
-                <span>← Máxima fidelidad (1)</span>
-                <span>Dulce (24–32)</span>
-                <span>Más compresión (70) →</span>
-              </div>
-            </div>
-
-            <div id="live-bitrate-group" class="field-group hidden">
-              <label class="field-label" for="encode-bitrate">Bitrate Objetivo (kbps — CBR)</label>
-              <input id="encode-bitrate" class="input-control" type="number" min="300" max="100000" step="250" value="6000">
-            </div>
-
-            <div class="summary-box">
-              <div class="summary-row">
-                <span>Resumen:</span>
-                <strong id="encode-summary-text">IAV1 Neural · VOD · Preset 6 · CRF 26 · 10-bit</strong>
-              </div>
-              <div class="summary-row">
-                <span>Archivo resultante:</span>
-                <code id="encode-preview-file">—</code>
+              <div class="preview-stage">
+                <div id="preview-placeholder" class="preview-placeholder">
+                  Abre un video fuente para previsualizar hasta 10 fotogramas distribuidos a lo largo del clip.
+                </div>
+                <img id="preview-img" class="preview-img hidden" alt="Previsualización de fotograma de origen">
+                <span id="preview-time-badge" class="preview-time-badge hidden">00:00</span>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- Registro desplegable opcional -->
-        <details id="log-details" class="log-drawer">
-          <summary>Registro de proceso (CLI en vivo)</summary>
-          <pre id="job-log-output" class="log-pre">Esperando inicio de tarea...</pre>
-        </details>
+        <!-- SUB-TAB 2: DIMENSIONES -->
+        <div id="subpanel-dimensions" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-btn-dimensions" hidden>
+          <div class="grid-three">
+            <div class="card">
+              <div class="card-header-row">
+                <h2 class="card-title">Orientación y Recorte (Crop)</h2>
+                <button id="btn-auto-crop" class="btn-secondary btn-xs" type="button" disabled>Detectar Automático</button>
+              </div>
+
+              <div class="form-row-two">
+                <div class="field-group">
+                  <label class="field-label" for="opt-rotate">Rotación</label>
+                  <select id="opt-rotate" class="input-control">
+                    <option value="0" selected>0° (Original)</option>
+                    <option value="90">90° Horario</option>
+                    <option value="180">180°</option>
+                    <option value="270">270° Antihorario</option>
+                  </select>
+                </div>
+                <div class="field-group checkbox-align">
+                  <label class="checkbox-label" for="opt-hflip">
+                    <input id="opt-hflip" type="checkbox">
+                    <span>Voltear horizontal (Espejo)</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="crop-grid">
+                <div class="field-group">
+                  <label class="field-label" for="opt-crop-top">Superior (px)</label>
+                  <input id="opt-crop-top" class="input-control" type="number" min="0" step="2" value="0">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-crop-bottom">Inferior (px)</label>
+                  <input id="opt-crop-bottom" class="input-control" type="number" min="0" step="2" value="0">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-crop-left">Izquierda (px)</label>
+                  <input id="opt-crop-left" class="input-control" type="number" min="0" step="2" value="0">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-crop-right">Derecha (px)</label>
+                  <input id="opt-crop-right" class="input-control" type="number" min="0" step="2" value="0">
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2 class="card-title">Resolución y Escalado (Lanczos)</h2>
+
+              <div class="field-group">
+                <label class="field-label" for="opt-res-limit">Límite de Resolución</label>
+                <select id="opt-res-limit" class="input-control">
+                  <option value="none" selected>Sin límite (Original)</option>
+                  <option value="2160p">2160p 4K UHD (3840×2160)</option>
+                  <option value="1440p">1440p QHD (2560×1440)</option>
+                  <option value="1080p">1080p Full HD (1920×1080)</option>
+                  <option value="720p">720p HD (1280×720)</option>
+                  <option value="480p">480p SD (854×480)</option>
+                </select>
+              </div>
+
+              <div class="form-row-two">
+                <div class="field-group">
+                  <label class="field-label" for="opt-scale-w">Ancho personalizado</label>
+                  <input id="opt-scale-w" class="input-control" type="number" min="0" step="2" placeholder="Auto">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-scale-h">Alto personalizado</label>
+                  <input id="opt-scale-h" class="input-control" type="number" min="0" step="2" placeholder="Auto">
+                </div>
+              </div>
+
+              <div class="checkbox-stack">
+                <label class="checkbox-label" for="opt-keep-aspect">
+                  <input id="opt-keep-aspect" type="checkbox" checked>
+                  <span>Mantener relación de aspecto</span>
+                </label>
+                <label class="checkbox-label" for="opt-allow-upscale">
+                  <input id="opt-allow-upscale" type="checkbox">
+                  <span>Permitir escalado superior (Upscale)</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2 class="card-title">Bordes y Relleno (Pad)</h2>
+
+              <div class="crop-grid">
+                <div class="field-group">
+                  <label class="field-label" for="opt-pad-top">Superior (px)</label>
+                  <input id="opt-pad-top" class="input-control" type="number" min="0" step="2" value="0">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-pad-bottom">Inferior (px)</label>
+                  <input id="opt-pad-bottom" class="input-control" type="number" min="0" step="2" value="0">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-pad-left">Izquierda (px)</label>
+                  <input id="opt-pad-left" class="input-control" type="number" min="0" step="2" value="0">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-pad-right">Derecha (px)</label>
+                  <input id="opt-pad-right" class="input-control" type="number" min="0" step="2" value="0">
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="opt-pad-color">Color de borde</label>
+                <select id="opt-pad-color" class="input-control">
+                  <option value="black" selected>Negro (black)</option>
+                  <option value="white">Blanco (white)</option>
+                  <option value="gray">Gris (gray)</option>
+                  <option value="#101010">Oscuro (#101010)</option>
+                </select>
+              </div>
+
+              <div class="summary-box compact-box">
+                <div class="summary-row">
+                  <span>Resolución final estimada:</span>
+                  <strong id="dims-output-readout">—</strong>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-TAB 3: FILTROS -->
+        <div id="subpanel-filters" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-btn-filters" hidden>
+          <div class="grid-two">
+            <div class="card">
+              <h2 class="card-title">Desentrelazado y Limpieza</h2>
+
+              <div class="field-group">
+                <label class="field-label" for="opt-deinterlace">Desentrelazar</label>
+                <select id="opt-deinterlace" class="input-control">
+                  <option value="off" selected>Desactivado</option>
+                  <option value="bwdif">BWDIF (Recomendado — alta precisión)</option>
+                  <option value="bwdif_bob">BWDIF Bob (Doble FPS)</option>
+                  <option value="yadif">YADIF (Estándar)</option>
+                  <option value="yadif_bob">YADIF Bob (Doble FPS)</option>
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="opt-denoise">Reducción de Ruido (Denoise)</label>
+                <select id="opt-denoise" class="input-control">
+                  <option value="off" selected>Desactivado</option>
+                  <option value="hqdn3d_light">HQDN3D Suave (preserva textura)</option>
+                  <option value="hqdn3d_medium">HQDN3D Medio</option>
+                  <option value="hqdn3d_strong">HQDN3D Fuerte</option>
+                  <option value="nlmeans_light">NLMeans Suave (alta calidad, lento)</option>
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="opt-deblock">Desbloquear (Deblock)</label>
+                <select id="opt-deblock" class="input-control">
+                  <option value="off" selected>Desactivado</option>
+                  <option value="ultralight">Ultra suave</option>
+                  <option value="light">Suave (weak)</option>
+                  <option value="medium">Medio (strong)</option>
+                  <option value="strong">Fuerte (block 8)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2 class="card-title">Enfoque y Color</h2>
+
+              <div class="field-group">
+                <label class="field-label" for="opt-sharpen">Enfocar (Unsharp)</label>
+                <select id="opt-sharpen" class="input-control">
+                  <option value="off" selected>Desactivado</option>
+                  <option value="light">Suave (0.4)</option>
+                  <option value="medium">Medio (0.8)</option>
+                  <option value="strong">Fuerte (1.25)</option>
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="opt-colorspace">Espacio de Color (Conversión)</label>
+                <select id="opt-colorspace" class="input-control">
+                  <option value="off" selected>Desactivado (Preservar original / HDR10)</option>
+                  <option value="bt709">BT.709 (SDR HD)</option>
+                  <option value="bt2020nc">BT.2020 NCL (UHD)</option>
+                  <option value="bt601">BT.601 (SD)</option>
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label class="checkbox-label" for="opt-grayscale">
+                  <input id="opt-grayscale" type="checkbox">
+                  <span>Escala de grises (saturación 0 — mantiene 10-bit)</span>
+                </label>
+              </div>
+
+              <p class="hint-text">
+                Los filtros se aplican en FFmpeg antes del análisis perceptual IAV1 para que el mapa Delta-QP coincida exactamente con la imagen filtrada.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-TAB 4: VIDEO -->
+        <div id="subpanel-video" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-btn-video" hidden>
+          <div class="grid-two">
+            <div class="card">
+              <h2 class="card-title">Motor IAV1 / SVT-AV1</h2>
+
+              <div class="field-group">
+                <span class="field-label">Motor de Codificación</span>
+                <div class="engine-selector" role="radiogroup" aria-label="Motor de codificación">
+                  <label class="engine-option active" data-engine="iav1_neural">
+                    <input type="radio" name="engine" value="iav1_neural" checked>
+                    <div class="engine-body">
+                      <strong>IAV1 Neural (ONNX)</strong>
+                      <small>Mapa perceptual Delta-QP + SVT-AV1-PSY</small>
+                    </div>
+                  </label>
+                  <label class="engine-option" data-engine="svt_standard">
+                    <input type="radio" name="engine" value="svt_standard">
+                    <div class="engine-body">
+                      <strong>SVT-AV1 Estándar</strong>
+                      <small>Referencia base sin ROI ni tuning PSY</small>
+                    </div>
+                  </label>
+                </div>
+              </div>
+
+              <div class="form-row-two">
+                <div class="field-group">
+                  <label class="field-label" for="encode-bitdepth">Profundidad de Color</label>
+                  <select id="encode-bitdepth" class="input-control">
+                    <option value="10" selected>10-bit (Recomendado)</option>
+                    <option value="8">8-bit</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-color-range">Rango de Color</label>
+                  <select id="opt-color-range" class="input-control">
+                    <option value="auto" selected>Automático (Origen)</option>
+                    <option value="limited">Limitado (TV 16–235)</option>
+                    <option value="full">Completo (PC 0–255)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-row-two">
+                <div class="field-group">
+                  <label class="field-label" for="opt-fps-mode">Fotogramas por segundo (FPS)</label>
+                  <select id="opt-fps-mode" class="input-control">
+                    <option value="same" selected>Igual al original</option>
+                    <option value="23.976">23.976 (NTSC Film)</option>
+                    <option value="24">24</option>
+                    <option value="25">25 (PAL)</option>
+                    <option value="29.97">29.97</option>
+                    <option value="30">30</option>
+                    <option value="50">50</option>
+                    <option value="59.94">59.94</option>
+                    <option value="60">60</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-fps-pacing">Cadencia FPS</label>
+                  <select id="opt-fps-pacing" class="input-control">
+                    <option value="cfr" selected>FPS Constante (CFR)</option>
+                    <option value="vfr">FPS Variable (VFR)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-row-two">
+                <div class="field-group">
+                  <label class="field-label" for="encode-device">Dispositivo Analizador IA</label>
+                  <select id="encode-device" class="input-control">
+                    <option value="auto" selected>Auto (GPU si disponible)</option>
+                    <option value="cuda">CUDA (GPU NVIDIA)</option>
+                    <option value="cpu">CPU</option>
+                  </select>
+                </div>
+                <div class="field-group checkbox-align">
+                  <label class="checkbox-label" for="encode-archival12">
+                    <input id="encode-archival12" type="checkbox">
+                    <span>12-bit Archivo (libaom-av1)</span>
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2 class="card-title">Calidad y Opciones del Codificador</h2>
+
+              <div class="field-group">
+                <label class="field-label" for="encode-mode">Control de Calidad</label>
+                <select id="encode-mode" class="input-control">
+                  <option value="vod" selected>Calidad constante (RF / CRF — VOD)</option>
+                  <option value="live">Bitrate promedio (kbps — Live/CBR)</option>
+                </select>
+              </div>
+
+              <div id="vod-crf-group" class="field-group">
+                <div class="slider-header">
+                  <label class="field-label" for="encode-crf">Calidad Constante (RF / CRF)</label>
+                  <span id="encode-crf-val" class="value-badge">CRF 26</span>
+                </div>
+                <input id="encode-crf" type="range" min="1" max="70" step="1" value="26">
+                <div class="slider-hints">
+                  <span>← Mayor calidad (1)</span>
+                  <span>Recomendado (22–32)</span>
+                  <span>Menor tamaño (70) →</span>
+                </div>
+              </div>
+
+              <div id="live-bitrate-group" class="field-group hidden">
+                <label class="field-label" for="encode-bitrate">Bitrate Promedio (kbps)</label>
+                <input id="encode-bitrate" class="input-control" type="number" min="300" max="100000" step="250" value="6000">
+              </div>
+
+              <div class="field-group">
+                <div class="slider-header">
+                  <label class="field-label" for="encode-preset">Preset SVT-AV1 (Velocidad vs Compresión)</label>
+                  <span id="encode-preset-val" class="value-badge">Preset 6</span>
+                </div>
+                <input id="encode-preset" type="range" min="0" max="13" step="1" value="6">
+                <div class="slider-hints">
+                  <span>← Más lento / Mejor (0)</span>
+                  <span>Equilibrado (6)</span>
+                  <span>Más rápido (13) →</span>
+                </div>
+              </div>
+
+              <div class="form-row-two">
+                <div class="field-group">
+                  <label class="field-label" for="opt-tune">Optimizar Codificador (Tune)</label>
+                  <select id="opt-tune" class="input-control">
+                    <option value="auto" selected>Automático (Perfil IAV1)</option>
+                    <option value="vq">VQ (Calidad Visual)</option>
+                    <option value="psnr">PSNR</option>
+                    <option value="ssim">SSIM</option>
+                    <option value="subjective_ssim">Subjective SSIM (PSY)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-fast-decode">Decodificación rápida</label>
+                  <select id="opt-fast-decode" class="input-control">
+                    <option value="0" selected>Desactivado (0)</option>
+                    <option value="1">Nivel 1 (Ligero)</option>
+                    <option value="2">Nivel 2 (Alto)</option>
+                    <option value="3">Nivel 3 (Máximo)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-row-two">
+                <div class="field-group">
+                  <label class="field-label" for="opt-profile">Perfil AV1</label>
+                  <select id="opt-profile" class="input-control">
+                    <option value="auto" selected>Automático</option>
+                    <option value="main">Main (4:2:0 8/10-bit)</option>
+                    <option value="high">High (4:4:4)</option>
+                    <option value="professional">Professional</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="opt-level">Nivel AV1</label>
+                  <select id="opt-level" class="input-control">
+                    <option value="auto" selected>Automático</option>
+                    <option value="4.0">4.0 (1080p30)</option>
+                    <option value="4.1">4.1 (1080p60)</option>
+                    <option value="5.0">5.0 (4K30)</option>
+                    <option value="5.1">5.1 (4K60)</option>
+                    <option value="6.0">6.0 (8K30)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="opt-extra-svt">Opciones avanzadas SVT-AV1</label>
+                <input id="opt-extra-svt" class="input-control mono-input" type="text" placeholder="Ej: film-grain=8:enable-overlays=1">
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-TAB 5: AUDIO -->
+        <div id="subpanel-audio" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-btn-audio" hidden>
+          <div class="card">
+            <div class="card-header-row">
+              <h2 class="card-title">Pistas de Audio</h2>
+              <div class="inline-actions">
+                <button id="btn-audio-add" class="btn-secondary btn-xs" type="button">+ Agregar pista</button>
+                <button id="btn-audio-reset" class="btn-secondary btn-xs" type="button">Cargar todas de origen</button>
+                <button id="btn-audio-clear" class="btn-secondary btn-xs" type="button">Quitar todas</button>
+              </div>
+            </div>
+
+            <div tabindex="0" role="region" aria-label="Tabla de pistas de audio" class="table-wrap tracks-table-wrap">
+              <table class="history-table tracks-table">
+                <thead>
+                  <tr>
+                    <th>Pista de Origen</th>
+                    <th>Códec</th>
+                    <th>Bitrate</th>
+                    <th>Mixdown</th>
+                    <th>Frecuencia</th>
+                    <th>Ganancia (dB)</th>
+                    <th>Título</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="audio-tracks-body">
+                  <tr><td colspan="8" class="empty-cell">Abre un video para listar sus pistas de audio (por defecto se copian en Passthru).</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-TAB 6: SUBTÍTULOS -->
+        <div id="subpanel-subtitles" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-btn-subtitles" hidden>
+          <div class="card">
+            <div class="card-header-row">
+              <h2 class="card-title">Pistas de Subtítulos</h2>
+              <div class="inline-actions">
+                <button id="btn-sub-add" class="btn-secondary btn-xs" type="button">+ Agregar pista interna</button>
+                <button id="btn-sub-import" class="btn-secondary btn-xs" type="button">Importar .SRT / .ASS</button>
+                <button id="btn-sub-clear" class="btn-secondary btn-xs" type="button">Quitar todos</button>
+              </div>
+            </div>
+
+            <div tabindex="0" role="region" aria-label="Tabla de subtítulos" class="table-wrap tracks-table-wrap">
+              <table class="history-table tracks-table">
+                <thead>
+                  <tr>
+                    <th>Pista / Archivo</th>
+                    <th>Idioma</th>
+                    <th>Solo forzado</th>
+                    <th>Por defecto</th>
+                    <th>Quemar (Forzar)</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="subtitle-tracks-body">
+                  <tr><td colspan="6" class="empty-cell">Sin pistas de subtítulos configuradas (se conservarán en Passthru si existen en el origen).</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- SUB-TAB 7: CAPÍTULOS -->
+        <div id="subpanel-chapters" class="subtab-panel" role="tabpanel" aria-labelledby="subtab-btn-chapters" hidden>
+          <div class="card">
+            <div class="card-header-row">
+              <label class="checkbox-label" for="opt-create-chapters">
+                <input id="opt-create-chapters" type="checkbox" checked>
+                <strong>Crear marcadores de capítulo</strong>
+              </label>
+              <div class="inline-actions">
+                <button id="btn-ch-add" class="btn-secondary btn-xs" type="button">+ Agregar capítulo</button>
+                <button id="btn-ch-import" class="btn-secondary btn-xs" type="button">Importar JSON</button>
+                <button id="btn-ch-export" class="btn-secondary btn-xs" type="button">Exportar FFMETADATA</button>
+                <input id="chapters-file-input" type="file" accept=".json,.txt" class="hidden">
+              </div>
+            </div>
+
+            <div tabindex="0" role="region" aria-label="Tabla de capítulos" class="table-wrap tracks-table-wrap">
+              <table class="history-table tracks-table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Inicio (s)</th>
+                    <th>Fin (s)</th>
+                    <th>Duración</th>
+                    <th>Nombre del Capítulo</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="chapters-body">
+                  <tr><td colspan="6" class="empty-cell">No se detectaron capítulos en el video origen.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
       </section>
 
-      <!-- TAB 2: BENCHMARK -->
-      <section id="panel-benchmark" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-benchmark">
+      <!-- TAB 2: BENCHMARK (CONSERVADO 100%) -->
+      <section id="panel-benchmark" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-benchmark" hidden>
         <div class="card bench-controls-card">
           <div class="bench-controls-grid">
             <div class="field-group">
@@ -257,7 +745,6 @@
           </p>
         </div>
 
-        <!-- Tarjetas comparativas -->
         <div id="bench-results-section" class="bench-results hidden">
           <div class="bench-results-header">
             <h3 id="bench-results-title">Resultados del Benchmark</h3>
@@ -316,13 +803,12 @@
           </div>
         </div>
 
-        <!-- Historial -->
         <div class="card history-card">
           <div class="card-header-row">
             <h3 class="card-title">Historial de Benchmarks Guardados</h3>
             <small class="muted">temp/studio_benchmarks.json</small>
           </div>
-          <div class="table-wrap">
+          <div tabindex="0" role="region" aria-label="Historial de benchmarks" class="table-wrap">
             <table class="history-table">
               <thead>
                 <tr>
@@ -344,8 +830,8 @@
         </div>
       </section>
 
-      <!-- TAB 3: COMPARADOR VISUAL A/B -->
-      <section id="panel-compare" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-compare">
+      <!-- TAB 3: COMPARADOR VISUAL A/B (CONSERVADO 100%) -->
+      <section id="panel-compare" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-compare" hidden>
         <div class="card compare-controls">
           <div class="compare-grid">
             <div class="field-group">
@@ -411,10 +897,9 @@
         </div>
       </section>
 
-      <!-- TAB 4: MODELOS Y RELEASES -->
-      <section id="panel-models" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-models">
+      <!-- TAB 4: MODELOS Y RELEASES (CONSERVADO 100%) -->
+      <section id="panel-models" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-models" hidden>
         <div class="models-grid">
-          <!-- Formulario Empaquetar Modelo Actual -->
           <div class="card">
             <div class="card-header-row">
               <h2 id="package-form-heading" class="card-title">Empaquetar Modelo Actual</h2>
@@ -500,7 +985,6 @@
             </div>
           </div>
 
-          <!-- Lista de Versiones Guardadas -->
           <div class="card">
             <div class="card-header-row">
               <h2 class="card-title">Versiones Guardadas (models_manifest.json)</h2>
@@ -520,9 +1004,17 @@
     <!-- FRANJA INFERIOR ESTILO HANDBRAKE -->
     <footer class="bottom-bar" role="contentinfo">
       <div class="dest-row">
-        <label class="strip-label" for="output-path">Guardar como:</label>
+        <label class="strip-label" for="output-path">Guardar Como:</label>
         <input id="output-path" class="dest-input" type="text" placeholder="Ruta automática al abrir un video...">
-        <button id="btn-browse-output" class="btn-secondary" type="button">Explorar...</button>
+        <button id="btn-browse-output" class="btn-secondary" type="button">Examinar</button>
+        <div class="when-done-wrap">
+          <label class="range-label" for="when-done-select">Al terminar:</label>
+          <select id="when-done-select" class="compact-select">
+            <option value="none" selected>No hacer nada</option>
+            <option value="open_folder">Abrir carpeta de salida</option>
+            <option value="notify">Notificar</option>
+          </select>
+        </div>
       </div>
 
       <div class="progress-row">
@@ -534,6 +1026,72 @@
       </div>
     </footer>
   </div>
+
+  <!-- MODAL: COLA DE CODIFICACIÓN -->
+  <dialog id="dialog-queue" class="studio-dialog" closedby="any" aria-labelledby="dialog-queue-title">
+    <div class="dialog-header">
+      <h1 id="dialog-queue-title">Cola de Codificación</h1>
+      <form method="dialog"><button class="btn-icon-del" type="submit" aria-label="Cerrar cola">✕</button></form>
+    </div>
+    <div class="dialog-body">
+      <div class="dialog-toolbar">
+        <button id="btn-queue-start" class="tool-btn tool-btn-start btn-xs" type="button">Iniciar Cola</button>
+        <button id="btn-queue-clear-done" class="btn-secondary btn-xs" type="button">Limpiar completados</button>
+        <button id="btn-queue-clear-all" class="btn-secondary btn-xs" type="button">Vaciar cola</button>
+      </div>
+      <div tabindex="0" role="region" aria-label="Trabajos en cola" class="table-wrap dialog-table-wrap">
+        <table class="history-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Trabajo</th>
+              <th>Estado</th>
+              <th>Acciones</th>
+            </tr>
+          </thead>
+          <tbody id="queue-table-body">
+            <tr><td colspan="4" class="empty-cell">La cola está vacía.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL: REGISTRO DE ACTIVIDAD -->
+  <dialog id="dialog-activity" class="studio-dialog studio-dialog-lg" closedby="any" aria-labelledby="dialog-activity-title">
+    <div class="dialog-header">
+      <h1 id="dialog-activity-title">Registro de Actividad (CLI en vivo)</h1>
+      <div class="inline-actions">
+        <button id="btn-copy-log" class="btn-secondary btn-xs" type="button">Copiar registro</button>
+        <form method="dialog"><button class="btn-icon-del" type="submit" aria-label="Cerrar registro">✕</button></form>
+      </div>
+    </div>
+    <div class="dialog-body">
+      <pre id="job-log-output" class="log-pre log-pre-tall">Esperando inicio de tarea...</pre>
+    </div>
+  </dialog>
+
+  <!-- MODAL: GUARDAR PREAJUSTE -->
+  <dialog id="dialog-save-preset" class="studio-dialog studio-dialog-sm" closedby="any" aria-labelledby="dialog-preset-title">
+    <div class="dialog-header">
+      <h1 id="dialog-preset-title">Guardar nuevo preajuste</h1>
+      <form method="dialog"><button class="btn-icon-del" type="submit" aria-label="Cerrar">✕</button></form>
+    </div>
+    <form id="save-preset-form" class="dialog-body">
+      <div class="field-group">
+        <label class="field-label" for="new-preset-name">Nombre del preajuste *</label>
+        <input id="new-preset-name" class="input-control" type="text" required maxlength="60" placeholder="Ej: Mi IAV1 1080p Películas" autofocus>
+      </div>
+      <div class="field-group">
+        <label class="field-label" for="new-preset-desc">Descripción</label>
+        <input id="new-preset-desc" class="input-control" type="text" maxlength="140" placeholder="Opcional...">
+      </div>
+      <div class="dialog-footer">
+        <button id="btn-cancel-preset" class="btn-secondary" type="button">Cancelar</button>
+        <button class="btn-primary-inline btn-fit" type="submit">Guardar preajuste</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="/static/app.js"></script>
