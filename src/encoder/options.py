@@ -209,6 +209,7 @@ class EncodeOptions:
     grayscale: bool = False
 
     # Video / SVT-AV1
+    hwaccel: str = "auto"  # auto | cuda | cpu
     fps_mode: str = "same"  # same | 23.976 | 24 | 25 | 29.97 | 30 | 50 | 59.94 | 60
     fps_pacing: str = "cfr"  # cfr | vfr
     color_range: str = "auto"  # auto | limited | full
@@ -270,6 +271,10 @@ class EncodeOptions:
         if not _SAFE_COLOR_RE.match(pad_color):
             pad_color = "black"
 
+        hwaccel_val = str(data.get("hwaccel") or "auto").strip().lower()
+        if hwaccel_val not in ("auto", "cuda", "cpu"):
+            hwaccel_val = "auto"
+
         return cls(
             container=str(data.get("container") or "mkv").strip().lower(),
             web_optimized=bool(data.get("web_optimized", False)),
@@ -296,6 +301,7 @@ class EncodeOptions:
             deblock=str(data.get("deblock") or "off").strip().lower(),
             colorspace=str(data.get("colorspace") or "off").strip().lower(),
             grayscale=bool(data.get("grayscale", False)),
+            hwaccel=hwaccel_val,
             fps_mode=str(data.get("fps_mode") or "same").strip().lower(),
             fps_pacing=str(data.get("fps_pacing") or "cfr").strip().lower(),
             color_range=str(data.get("color_range") or "auto").strip().lower(),

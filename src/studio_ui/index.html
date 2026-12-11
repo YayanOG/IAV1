@@ -495,12 +495,21 @@
                     <option value="cpu">CPU</option>
                   </select>
                 </div>
-                <div class="field-group checkbox-align">
-                  <label class="checkbox-label" for="encode-archival12">
-                    <input id="encode-archival12" type="checkbox">
-                    <span>12-bit Archivo (libaom-av1)</span>
-                  </label>
+                <div class="field-group">
+                  <label class="field-label" for="opt-hwaccel">Decodificación Hardware (NVDEC)</label>
+                  <select id="opt-hwaccel" class="input-control">
+                    <option value="auto" selected>Auto (NVDEC + fallback CPU)</option>
+                    <option value="cuda">CUDA (NVIDIA NVDEC)</option>
+                    <option value="cpu">CPU (Software)</option>
+                  </select>
                 </div>
+              </div>
+
+              <div class="field-group checkbox-align">
+                <label class="checkbox-label" for="encode-archival12">
+                  <input id="encode-archival12" type="checkbox">
+                  <span>12-bit Archivo (libaom-av1)</span>
+                </label>
               </div>
             </div>
 

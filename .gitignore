@@ -45,6 +45,12 @@ __pycache__/
 dist/
 build/
 
+# Secrets & credentials
+.env
+.env.*
+*.key
+*.pem
+
 # IDE & OS metadata
 .vscode/
 .idea/

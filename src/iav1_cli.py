@@ -92,6 +92,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         analyzer_mode=args.analyzer,
         model_path=args.model_path,
         encode_options=encode_options,
+        hwaccel=args.hwaccel,
     )
     print(f"IAV1 Encode Complete ({res.mode} | {res.encoder_backend})")
     print("-" * 64)
@@ -203,6 +204,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["auto", "cuda", "cpu"],
         default="auto",
         help="Perceptual analyzer compute backend.",
+    )
+    p_enc.add_argument(
+        "--hwaccel",
+        choices=["auto", "cuda", "cpu"],
+        default="auto",
+        help="FFmpeg hardware decoder acceleration (auto uses NVIDIA NVDEC with silent CPU fallback).",
     )
     p_enc.add_argument(
         "--analyzer",

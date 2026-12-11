@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 140" width="520" height="140" role="img" aria-label="IAV1 Neural Perceptual AV1 Logo">
+  <defs>
+    <linearGradient id="iav1-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#06B6D4"/>
+      <stop offset="52%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+    <linearGradient id="iav1-prism-fill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#8B5CF6" stop-opacity="0.24"/>
+    </linearGradient>
+    <linearGradient id="iav1-facet" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#6366F1" stop-opacity="0.06"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Geometric Hexagon Prism Emblem -->
+  <g transform="translate(18, 14)">
+    <!-- Outer hexagon frame -->
+    <polygon
+      points="56,4 102,30 102,82 56,108 10,82 10,30"
+      fill="url(#iav1-prism-fill)"
+      stroke="url(#iav1-grad)"
+      stroke-width="3.2"
+      stroke-linejoin="round"
+    />
+    <!-- Inner prism facet lines -->
+    <polygon
+      points="56,4 102,30 56,56 10,30"
+      fill="url(#iav1-facet)"
+    />
+    <line x1="56" y1="4" x2="56" y2="56" stroke="url(#iav1-grad)" stroke-width="1.6" stroke-opacity="0.65"/>
+    <line x1="102" y1="30" x2="56" y2="56" stroke="url(#iav1-grad)" stroke-width="1.6" stroke-opacity="0.65"/>
+    <line x1="10" y1="30" x2="56" y2="56" stroke="url(#iav1-grad)" stroke-width="1.6" stroke-opacity="0.65"/>
+    <line x1="56" y1="56" x2="56" y2="108" stroke="url(#iav1-grad)" stroke-width="1.8" stroke-opacity="0.5"/>
+
+    <!-- Neural connections to vertices -->
+    <line x1="56" y1="56" x2="34" y2="43" stroke="#06B6D4" stroke-width="1.8" stroke-opacity="0.9"/>
+    <line x1="56" y1="56" x2="78" y2="43" stroke="#3B82F6" stroke-width="1.8" stroke-opacity="0.9"/>
+    <line x1="56" y1="56" x2="34" y2="71" stroke="#6366F1" stroke-width="1.8" stroke-opacity="0.9"/>
+    <line x1="56" y1="56" x2="78" y2="71" stroke="#8B5CF6" stroke-width="1.8" stroke-opacity="0.9"/>
+
+    <!-- Peripheral neural nodes -->
+    <circle cx="34" cy="43" r="4.2" fill="#06B6D4"/>
+    <circle cx="78" cy="43" r="4.2" fill="#3B82F6"/>
+    <circle cx="34" cy="71" r="4.2" fill="#6366F1"/>
+    <circle cx="78" cy="71" r="4.2" fill="#8B5CF6"/>
+
+    <!-- Central perceptual core node -->
+    <circle cx="56" cy="56" r="11" fill="#0F172A" stroke="url(#iav1-grad)" stroke-width="2.8"/>
+    <circle cx="56" cy="56" r="4.5" fill="url(#iav1-grad)"/>
+  </g>
+
+  <!-- Wordmark (high-contrast gradient readable on both light and dark themes) -->
+  <g transform="translate(148, 0)">
+    <text
+      x="0"
+      y="78"
+      font-family="Segoe UI, Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif"
+      font-size="62"
+      font-weight="800"
+      letter-spacing="4"
+      fill="url(#iav1-grad)"
+    >IAV1</text>
+
+    <rect x="2" y="92" width="332" height="2" rx="1" fill="url(#iav1-grad)" opacity="0.45"/>
+
+    <text
+      x="2"
+      y="114"
+      font-family="Segoe UI, Inter, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif"
+      font-size="14.5"
+      font-weight="600"
+      letter-spacing="3.2"
+      fill="#64748B"
+    >NEURAL PERCEPTUAL AV1</text>
+  </g>
+</svg>

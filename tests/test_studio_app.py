@@ -133,7 +133,7 @@ def test_build_benchmark_command_matches_real_iav1_cli(tmp_path: Path) -> None:
 
 def test_parse_benchmark_report_and_history_store(tmp_path: Path) -> None:
     raw_report = {
-        "input_path": "C:/IAV1/custom_samples/Arcane.mkv",
+        "input_path": "C:/IAV1/custom_samples/sample_1080p.mkv",
         "mode": "vod",
         "preset": 8,
         "timestamp_utc": "2026-12-10T10:00:00Z",
@@ -174,7 +174,7 @@ def test_parse_benchmark_report_and_history_store(tmp_path: Path) -> None:
 
     parsed = studio_server.parse_benchmark_report(raw_report)
     summary = parsed["summary"]
-    assert parsed["clip_name"] == "Arcane.mkv"
+    assert parsed["clip_name"] == "sample_1080p.mkv"
     assert parsed["crfs"] == [30]
     assert summary["std_ssimulacra2"] == 78.4
     assert summary["iav1_ssimulacra2"] == 81.9
@@ -190,7 +190,7 @@ def test_parse_benchmark_report_and_history_store(tmp_path: Path) -> None:
     assert "id" in saved
     loaded = store.load()
     assert len(loaded) == 1
-    assert loaded[0]["clip_name"] == "Arcane.mkv"
+    assert loaded[0]["clip_name"] == "sample_1080p.mkv"
     assert store.delete(saved["id"]) is True
     assert store.load() == []
 

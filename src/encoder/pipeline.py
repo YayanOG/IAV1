@@ -1,15 +1,17 @@
-"""End-to-end hybrid perceptual AV1 encoding pipeline."""
+"""End-to-end hybrid perceptual AV1 encoding pipeline with NVDEC and overlapped GPU/CPU execution."""
 
 from __future__ import annotations
 
+import queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -52,6 +54,202 @@ class EncodeResult:
     scene_distribution: Dict[str, int] = field(default_factory=dict)
     svt_command: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
+    hwaccel_used: str = "cpu"
+
+
+NVDEC_COMPATIBLE_CODECS = frozenset({"h264", "hevc", "h265", "av1", "vp9"})
+NVDEC_INCOMPATIBLE_EXTENSIONS = frozenset({".y4m", ".yuv", ".y4m2"})
+OVERLAPPED_QUEUE_MAXSIZE = 4
+_PIPELINE_SENTINEL = object()
+
+
+def should_use_nvdec(hwaccel: str, codec_name: str, input_path: Path | str) -> bool:
+    """Return True when FFmpeg ``-hwaccel cuda`` (NVDEC) should be attempted."""
+    mode = (hwaccel or "auto").strip().lower()
+    if mode == "cpu":
+        return False
+    if Path(input_path).suffix.lower() in NVDEC_INCOMPATIBLE_EXTENSIONS:
+        return False
+    codec = (codec_name or "").strip().lower()
+    if codec not in NVDEC_COMPATIBLE_CODECS:
+        return False
+    return mode in {"auto", "cuda"}
+
+
+def build_ffmpeg_nvdec_command(base_cmd: Sequence[str], use_nvdec: bool) -> List[str]:
+    """Insert ``-hwaccel cuda`` before ``-i`` when NVDEC is enabled."""
+    cmd = list(base_cmd)
+    if not use_nvdec or "-hwaccel" in cmd:
+        return cmd
+    try:
+        idx = cmd.index("-i")
+    except ValueError:
+        return cmd
+    return cmd[:idx] + ["-hwaccel", "cuda"] + cmd[idx:]
+
+
+def _terminate_process_quietly(proc: Any) -> None:
+    """Close pipes and terminate a subprocess without raising or leaking handles."""
+    for pipe_name in ("stdin", "stdout", "stderr"):
+        pipe = getattr(proc, pipe_name, None)
+        if pipe is not None:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        else:
+            proc.wait(timeout=1.0)
+    except Exception:
+        pass
+
+
+def open_ffmpeg_decoder_with_fallback(
+    base_cmd: Sequence[str],
+    first_read_fn: Callable[[Any], bytes],
+    use_nvdec: bool,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+) -> Tuple[Any, bytes, str]:
+    """Start FFmpeg with NVDEC when requested, silently falling back to CPU on failure.
+
+    Returns ``(proc, first_chunk, actual_hwaccel)`` where ``actual_hwaccel`` is
+    ``"cuda"`` or ``"cpu"``.
+    """
+    if use_nvdec:
+        gpu_cmd = build_ffmpeg_nvdec_command(base_cmd, use_nvdec=True)
+        proc_gpu: Any = None
+        try:
+            proc_gpu = popen_fn(gpu_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if proc_gpu.stdout is not None:
+                first_chunk = first_read_fn(proc_gpu.stdout)
+                if first_chunk:
+                    return proc_gpu, first_chunk, "cuda"
+        except Exception:
+            pass
+        if proc_gpu is not None:
+            _terminate_process_quietly(proc_gpu)
+
+    cpu_cmd = build_ffmpeg_nvdec_command(base_cmd, use_nvdec=False)
+    proc_cpu = popen_fn(cpu_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    first_chunk = first_read_fn(proc_cpu.stdout) if proc_cpu.stdout is not None else b""
+    return proc_cpu, first_chunk, "cpu"
+
+
+def run_overlapped_pipeline(
+    producer_fn: Callable[[Callable[[Any], bool], threading.Event], None],
+    consumer_fn: Callable[[Any, threading.Event], None],
+    queue_maxsize: int = OVERLAPPED_QUEUE_MAXSIZE,
+    cancel_event: Optional[threading.Event] = None,
+) -> bool:
+    """Run a bounded producer-consumer pipeline with deadlock-free cancellation.
+
+    The producer thread (e.g. FFmpeg NVDEC + GPU ONNX analysis) runs ahead up to
+    ``queue_maxsize`` items while the consumer thread (e.g. CPU SVT-AV1) drains
+    continuously. Returns ``True`` if completed normally or ``False`` if cancelled.
+    """
+    cancel = cancel_event if cancel_event is not None else threading.Event()
+    work_q: queue.Queue[Any] = queue.Queue(maxsize=max(1, int(queue_maxsize)))
+    errors: List[BaseException] = []
+    err_lock = threading.Lock()
+
+    def _record_error(exc: BaseException) -> None:
+        with err_lock:
+            errors.append(exc)
+        cancel.set()
+
+    def _drain_queue() -> None:
+        while True:
+            try:
+                work_q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _emit(item: Any) -> bool:
+        while not cancel.is_set():
+            try:
+                work_q.put(item, timeout=0.05)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _producer_wrapper() -> None:
+        try:
+            producer_fn(_emit, cancel)
+        except BaseException as exc:
+            _record_error(exc)
+        finally:
+            # Always notify consumer without blocking indefinitely
+            while True:
+                try:
+                    work_q.put(_PIPELINE_SENTINEL, timeout=0.05)
+                    break
+                except queue.Full:
+                    if cancel.is_set():
+                        _drain_queue()
+                        try:
+                            work_q.put_nowait(_PIPELINE_SENTINEL)
+                        except queue.Full:
+                            pass
+                        break
+
+    def _consumer_wrapper() -> None:
+        try:
+            while not cancel.is_set():
+                try:
+                    item = work_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if item is _PIPELINE_SENTINEL:
+                    break
+                consumer_fn(item, cancel)
+        except BaseException as exc:
+            _record_error(exc)
+        finally:
+            if cancel.is_set():
+                _drain_queue()
+
+    t_prod = threading.Thread(target=_producer_wrapper, name="iav1-producer", daemon=True)
+    t_cons = threading.Thread(target=_consumer_wrapper, name="iav1-consumer", daemon=True)
+    t_prod.start()
+    t_cons.start()
+
+    try:
+        t_prod.join()
+        t_cons.join()
+    except KeyboardInterrupt:
+        cancel.set()
+        _drain_queue()
+        t_prod.join(timeout=2.0)
+        t_cons.join(timeout=2.0)
+        raise
+
+    if errors:
+        raise errors[0]
+    return not cancel.is_set()
+
+
+def _read_exact(stream: Any, size: int) -> bytes:
+    """Read exactly ``size`` bytes from a binary stream (or fewer at EOF)."""
+    if stream is None or size <= 0:
+        return b""
+    chunks: List[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    return data if len(data) == size else b""
 
 
 def _run_perceptual_analysis_pass(
@@ -63,8 +261,10 @@ def _run_perceptual_analysis_pass(
     analyzer: BasePerceptualAnalyzer,
     effective_width: Optional[int] = None,
     effective_height: Optional[int] = None,
-) -> List[FrameAnalysis]:
-    """Decode luma frames via FFmpeg pipe and run the perceptual analyzer per frame."""
+    hwaccel: str = "auto",
+    cancel_event: Optional[threading.Event] = None,
+) -> Tuple[List[FrameAnalysis], str]:
+    """Decode luma frames via FFmpeg (NVDEC with CPU fallback) overlapped with GPU/CPU analysis."""
     width = effective_width if effective_width is not None else stream_info.width
     height = effective_height if effective_height is not None else stream_info.height
     if target_bit_depth > 8:
@@ -78,7 +278,7 @@ def _run_perceptual_analysis_pass(
 
     frame_bytes = width * height * bytes_per_sample
     full_vf = [*vf_chain, "extractplanes=y"]
-    cmd = [
+    base_cmd = [
         str(ffmpeg_bin),
         "-v",
         "error",
@@ -105,25 +305,58 @@ def _run_perceptual_analysis_pass(
     analyzer.reset()
     analyses: List[FrameAnalysis] = []
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    assert proc.stdout is not None
-    try:
-        while True:
-            raw = proc.stdout.read(frame_bytes)
-            if not raw or len(raw) < frame_bytes:
+    use_nvdec = should_use_nvdec(hwaccel, stream_info.codec_name, input_path)
+    proc, first_raw, actual_hwaccel = open_ffmpeg_decoder_with_fallback(
+        base_cmd=base_cmd,
+        first_read_fn=lambda s: _read_exact(s, frame_bytes),
+        use_nvdec=use_nvdec,
+    )
+
+    def _produce_luma(emit: Callable[[Any], bool], cancel: threading.Event) -> None:
+        if first_raw and not emit(first_raw):
+            return
+        assert proc.stdout is not None
+        while not cancel.is_set():
+            raw = _read_exact(proc.stdout, frame_bytes)
+            if not raw:
                 break
-            luma = np.frombuffer(raw, dtype=dtype).reshape((height, width))
-            analyses.append(analyzer.analyze_frame(luma, effective_color))
+            if not emit(raw):
+                break
+
+    def _consume_luma(raw: bytes, _cancel: threading.Event) -> None:
+        luma = np.frombuffer(raw, dtype=dtype).reshape((height, width))
+        analyses.append(analyzer.analyze_frame(luma, effective_color))
+
+    stderr_text = ""
+    try:
+        run_overlapped_pipeline(
+            producer_fn=_produce_luma,
+            consumer_fn=_consume_luma,
+            queue_maxsize=OVERLAPPED_QUEUE_MAXSIZE,
+            cancel_event=cancel_event,
+        )
     finally:
-        proc.stdout.close()
-        stderr_text = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        if proc.stdout:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
         if proc.stderr:
-            proc.stderr.close()
+            try:
+                stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
+            except Exception:
+                stderr_text = ""
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            _terminate_process_quietly(proc)
         rc = proc.wait()
 
     if rc != 0 and not analyses:
         raise RuntimeError(f"FFmpeg luma extraction failed: {stderr_text.strip()}")
-    return analyses
+    return analyses, actual_hwaccel
 
 
 def encode_video(
@@ -143,6 +376,8 @@ def encode_video(
     model_path: Optional[Path | str] = None,
     bin_dir: Optional[Path] = None,
     encode_options: Optional[EncodeOptions] = None,
+    hwaccel: str = "auto",
+    cancel_event: Optional[threading.Event] = None,
 ) -> EncodeResult:
     """Execute the complete IAV1 encoding pipeline from inspection to muxed AV1 output."""
     in_path = Path(input_path).resolve()
@@ -256,6 +491,10 @@ def encode_video(
         avg_analysis_ms = 0.0
         scene_dist: Dict[str, int] = {}
         frames_analyzed = 0
+        effective_hwaccel = hwaccel
+        if effective_hwaccel == "auto" and encode_options is not None and encode_options.hwaccel in {"cuda", "cpu"}:
+            effective_hwaccel = encode_options.hwaccel
+        hwaccel_used = "cpu"
 
         if enable_roi and capabilities.supports("--roi-map-file"):
             selected_mode = (analyzer_mode or profile.analyzer.analyzer_mode or "auto").lower()
@@ -281,7 +520,7 @@ def encode_video(
                     config=profile.analyzer,
                     device=device,
                 )
-            analyses = _run_perceptual_analysis_pass(
+            analyses, hwaccel_used = _run_perceptual_analysis_pass(
                 ffmpeg_bin=ffmpeg_bin,
                 input_path=in_path,
                 stream_info=stream_info,
@@ -290,6 +529,8 @@ def encode_video(
                 analyzer=active_analyzer,
                 effective_width=eff_w,
                 effective_height=eff_h,
+                hwaccel=effective_hwaccel,
+                cancel_event=cancel_event,
             )
             if analyses:
                 roi_map_path = work_dir / "iav1_roi_map.txt"
@@ -338,28 +579,78 @@ def encode_video(
             vf_chain=full_vf_chain,
         )
 
-        # Stream YUV4MPEG2 from FFmpeg directly into SvtAv1EncApp stdin
-        dec_proc = subprocess.Popen(y4m_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        assert dec_proc.stdout is not None
-        enc_proc = subprocess.Popen(
-            svt_cmd,
-            stdin=dec_proc.stdout,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+        # Overlapped Producer (FFmpeg NVDEC -> bounded queue) -> Consumer (CPU SVT-AV1 stdin)
+        use_nvdec_encode = should_use_nvdec(effective_hwaccel, stream_info.codec_name, in_path)
+        y4m_chunk_size = max(65536, eff_w * eff_h * (3 if pixel_plan.target_bit_depth > 8 else 2))
+        dec_proc, first_y4m_chunk, hwaccel_used = open_ffmpeg_decoder_with_fallback(
+            base_cmd=y4m_cmd,
+            first_read_fn=lambda s: s.read(y4m_chunk_size) if s is not None else b"",
+            use_nvdec=use_nvdec_encode,
         )
-        dec_proc.stdout.close()  # Allow dec_proc to receive SIGPIPE if enc_proc exits
 
-        enc_stdout, enc_stderr = enc_proc.communicate()
-        dec_stderr = dec_proc.stderr.read() if dec_proc.stderr else b""
-        if dec_proc.stderr:
-            dec_proc.stderr.close()
-        dec_rc = dec_proc.wait()
+        svt_stdout_log = work_dir / "svt_stdout.log"
+        svt_stderr_log = work_dir / "svt_stderr.log"
+        with svt_stdout_log.open("wb") as svt_out_fh, svt_stderr_log.open("wb") as svt_err_fh:
+            enc_proc = subprocess.Popen(
+                svt_cmd,
+                stdin=subprocess.PIPE,
+                stdout=svt_out_fh,
+                stderr=svt_err_fh,
+            )
 
-        if enc_proc.returncode != 0 or not encoded_ivf.exists() or encoded_ivf.stat().st_size == 0:
+            def _produce_y4m(emit: Callable[[Any], bool], cancel: threading.Event) -> None:
+                if first_y4m_chunk and not emit(first_y4m_chunk):
+                    return
+                assert dec_proc.stdout is not None
+                while not cancel.is_set():
+                    chunk = dec_proc.stdout.read(y4m_chunk_size)
+                    if not chunk:
+                        break
+                    if not emit(chunk):
+                        break
+
+            def _consume_y4m(chunk: bytes, cancel: threading.Event) -> None:
+                if enc_proc.stdin is None:
+                    cancel.set()
+                    return
+                try:
+                    enc_proc.stdin.write(chunk)
+                except BrokenPipeError:
+                    cancel.set()
+
+            try:
+                run_overlapped_pipeline(
+                    producer_fn=_produce_y4m,
+                    consumer_fn=_consume_y4m,
+                    queue_maxsize=OVERLAPPED_QUEUE_MAXSIZE,
+                    cancel_event=cancel_event,
+                )
+            finally:
+                if enc_proc.stdin is not None:
+                    try:
+                        enc_proc.stdin.close()
+                    except Exception:
+                        pass
+                if dec_proc.stdout is not None:
+                    try:
+                        dec_proc.stdout.close()
+                    except Exception:
+                        pass
+
+            enc_rc = enc_proc.wait()
+            dec_stderr = dec_proc.stderr.read() if dec_proc.stderr else b""
+            if dec_proc.stderr:
+                dec_proc.stderr.close()
+            if dec_proc.poll() is None:
+                _terminate_process_quietly(dec_proc)
+            dec_rc = dec_proc.wait()
+
+        enc_stderr = svt_stderr_log.read_bytes() if svt_stderr_log.exists() else b""
+        if enc_rc != 0 or not encoded_ivf.exists() or encoded_ivf.stat().st_size == 0:
             err_msg = enc_stderr.decode("utf-8", errors="replace").strip()
             dec_msg = dec_stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(
-                f"SvtAv1EncApp failed (rc={enc_proc.returncode}, dec_rc={dec_rc}):\n"
+                f"SvtAv1EncApp failed (rc={enc_rc}, dec_rc={dec_rc}):\n"
                 f"SVT stderr: {err_msg}\nFFmpeg stderr: {dec_msg}"
             )
 
@@ -418,4 +709,5 @@ def encode_video(
         scene_distribution=scene_dist,
         svt_command=svt_cmd,
         warnings=warnings,
+        hwaccel_used=hwaccel_used,
     )

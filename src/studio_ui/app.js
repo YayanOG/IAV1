@@ -749,6 +749,7 @@
       deblock: $("opt-deblock").value,
       colorspace: $("opt-colorspace").value,
       grayscale: $("opt-grayscale").checked,
+      hwaccel: $("opt-hwaccel") ? $("opt-hwaccel").value : "auto",
       fps_mode: $("opt-fps-mode").value,
       fps_pacing: $("opt-fps-pacing").value,
       color_range: $("opt-color-range").value,
@@ -865,6 +866,7 @@
     if (o.deblock) $("opt-deblock").value = o.deblock;
     if (o.colorspace) $("opt-colorspace").value = o.colorspace;
     if (o.grayscale != null) $("opt-grayscale").checked = Boolean(o.grayscale);
+    if (o.hwaccel && $("opt-hwaccel")) $("opt-hwaccel").value = o.hwaccel;
     if (o.fps_mode) $("opt-fps-mode").value = o.fps_mode;
     if (o.fps_pacing) $("opt-fps-pacing").value = o.fps_pacing;
     if (o.color_range) $("opt-color-range").value = o.color_range;
