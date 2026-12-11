@@ -32,7 +32,12 @@ from .svt_av1 import (
     build_ffmpeg_decode_y4m_command,
     build_ffmpeg_mux_command,
     build_libaom_12bit_command,
+    build_progress_payload,
     build_svt_av1_command,
+    estimate_total_frames,
+    iter_unbuffered_lines,
+    parse_ffmpeg_progress_line,
+    parse_svt_progress_line,
 )
 
 
@@ -263,6 +268,9 @@ def _run_perceptual_analysis_pass(
     effective_height: Optional[int] = None,
     hwaccel: str = "auto",
     cancel_event: Optional[threading.Event] = None,
+    total_frames_hint: int = 1,
+    t_pipeline_start: Optional[float] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Tuple[List[FrameAnalysis], str]:
     """Decode luma frames via FFmpeg (NVDEC with CPU fallback) overlapped with GPU/CPU analysis."""
     width = effective_width if effective_width is not None else stream_info.width
@@ -323,9 +331,45 @@ def _run_perceptual_analysis_pass(
             if not emit(raw):
                 break
 
+    t_stage_start = time.perf_counter()
+    t_ref = t_pipeline_start if t_pipeline_start is not None else t_stage_start
+    last_emit = 0.0
+    est_total = max(1, int(total_frames_hint))
+
+    if progress_callback is not None:
+        try:
+            progress_callback(
+                build_progress_payload(
+                    stage="Decodificando + IA",
+                    current_frame=0,
+                    total_frames=est_total,
+                    elapsed_sec=time.perf_counter() - t_ref,
+                    stage_elapsed_sec=0.0,
+                )
+            )
+        except Exception:
+            pass
+
     def _consume_luma(raw: bytes, _cancel: threading.Event) -> None:
+        nonlocal last_emit
         luma = np.frombuffer(raw, dtype=dtype).reshape((height, width))
         analyses.append(analyzer.analyze_frame(luma, effective_color))
+        if progress_callback is not None:
+            now = time.perf_counter()
+            if (now - last_emit) >= 0.5:
+                last_emit = now
+                try:
+                    progress_callback(
+                        build_progress_payload(
+                            stage="Decodificando + IA",
+                            current_frame=len(analyses),
+                            total_frames=max(est_total, len(analyses)),
+                            elapsed_sec=now - t_ref,
+                            stage_elapsed_sec=now - t_stage_start,
+                        )
+                    )
+                except Exception:
+                    pass
 
     stderr_text = ""
     try:
@@ -356,6 +400,20 @@ def _run_perceptual_analysis_pass(
 
     if rc != 0 and not analyses:
         raise RuntimeError(f"FFmpeg luma extraction failed: {stderr_text.strip()}")
+    if progress_callback is not None and analyses:
+        now = time.perf_counter()
+        try:
+            progress_callback(
+                build_progress_payload(
+                    stage="Decodificando + IA",
+                    current_frame=len(analyses),
+                    total_frames=max(est_total, len(analyses)),
+                    elapsed_sec=now - t_ref,
+                    stage_elapsed_sec=now - t_stage_start,
+                )
+            )
+        except Exception:
+            pass
     return analyses, actual_hwaccel
 
 
@@ -378,6 +436,8 @@ def encode_video(
     encode_options: Optional[EncodeOptions] = None,
     hwaccel: str = "auto",
     cancel_event: Optional[threading.Event] = None,
+    progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    duration_override_sec: Optional[float] = None,
 ) -> EncodeResult:
     """Execute the complete IAV1 encoding pipeline from inspection to muxed AV1 output."""
     in_path = Path(input_path).resolve()
@@ -404,6 +464,18 @@ def encode_video(
 
     warnings: List[str] = list(stream_info.warnings) + list(pixel_plan.warnings)
     t_start = time.perf_counter()
+    est_total_frames = estimate_total_frames(
+        stream_info,
+        encode_options=encode_options,
+        duration_override_sec=duration_override_sec,
+    )
+
+    def _emit_progress(payload: Dict[str, Any]) -> None:
+        if progress_callback is not None:
+            try:
+                progress_callback(payload)
+            except Exception:
+                pass
 
     # Path A: 12-bit archival via libaom-av1
     if pixel_plan.encoder_backend == "libaom-av1":
@@ -417,13 +489,55 @@ def encode_video(
             crf=aom_crf,
             cpu_used=aom_cpu,
         )
-        proc = subprocess.run(aom_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if proc.returncode != 0:
-            raise RuntimeError(f"libaom-av1 archival 12-bit encode failed: {proc.stderr.strip()}")
+        _emit_progress(
+            build_progress_payload(
+                stage="Codificando IAV1",
+                current_frame=0,
+                total_frames=est_total_frames,
+                elapsed_sec=0.0,
+            )
+        )
+        aom_proc = subprocess.Popen(
+            aom_cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        stderr_lines: List[str] = []
+        last_aom_emit = 0.0
+        assert aom_proc.stderr is not None
+        for line in iter_unbuffered_lines(aom_proc.stderr):
+            stderr_lines.append(line)
+            parsed = parse_ffmpeg_progress_line(line)
+            if parsed is not None:
+                now = time.perf_counter()
+                if (now - last_aom_emit) >= 0.5:
+                    last_aom_emit = now
+                    _emit_progress(
+                        build_progress_payload(
+                            stage="Codificando IAV1",
+                            current_frame=parsed["current_frame"],
+                            total_frames=est_total_frames,
+                            elapsed_sec=now - t_start,
+                            fps_override=parsed.get("fps"),
+                        )
+                    )
+        aom_rc = aom_proc.wait()
+        if aom_rc != 0:
+            raise RuntimeError(f"libaom-av1 archival 12-bit encode failed: {' '.join(stderr_lines).strip()}")
         elapsed = max(time.perf_counter() - t_start, 1e-6)
         size_bytes = out_path.stat().st_size
-        frames = stream_info.nb_frames or max(1, int(round(stream_info.duration_sec * stream_info.fps)))
+        frames = stream_info.nb_frames or est_total_frames
         duration = stream_info.duration_sec or (frames / max(stream_info.fps, 1.0))
+        _emit_progress(
+            build_progress_payload(
+                stage="Codificando IAV1",
+                current_frame=frames,
+                total_frames=frames,
+                elapsed_sec=elapsed,
+                percent_override=100.0,
+            )
+        )
         return EncodeResult(
             input_path=str(in_path),
             output_path=str(out_path),
@@ -531,8 +645,12 @@ def encode_video(
                 effective_height=eff_h,
                 hwaccel=effective_hwaccel,
                 cancel_event=cancel_event,
+                total_frames_hint=est_total_frames,
+                t_pipeline_start=t_start,
+                progress_callback=progress_callback,
             )
             if analyses:
+                est_total_frames = max(est_total_frames, len(analyses))
                 roi_map_path = work_dir / "iav1_roi_map.txt"
                 frames_analyzed = write_roi_map_file(
                     analyses=analyses,
@@ -590,13 +708,82 @@ def encode_video(
 
         svt_stdout_log = work_dir / "svt_stdout.log"
         svt_stderr_log = work_dir / "svt_stderr.log"
+        t_encode_start = time.perf_counter()
+        _emit_progress(
+            build_progress_payload(
+                stage="Codificando IAV1",
+                current_frame=0,
+                total_frames=est_total_frames,
+                elapsed_sec=t_encode_start - t_start,
+                stage_elapsed_sec=0.0,
+            )
+        )
+
         with svt_stdout_log.open("wb") as svt_out_fh, svt_stderr_log.open("wb") as svt_err_fh:
             enc_proc = subprocess.Popen(
                 svt_cmd,
                 stdin=subprocess.PIPE,
-                stdout=svt_out_fh,
-                stderr=svt_err_fh,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
             )
+
+            prog_lock = threading.Lock()
+            prog_state = {"last_emit": 0.0, "last_frame": 0}
+
+            def _drain_svt_stream(pipe: Any, log_fh: Any) -> None:
+                if pipe is None:
+                    return
+                try:
+                    for line in iter_unbuffered_lines(pipe):
+                        try:
+                            log_fh.write((line + "\n").encode("utf-8", errors="replace"))
+                        except Exception:
+                            pass
+                        parsed = parse_svt_progress_line(line) or parse_ffmpeg_progress_line(line)
+                        if parsed is not None:
+                            curr_f = int(parsed["current_frame"])
+                            tot_f = int(parsed.get("total_frames") or est_total_frames)
+                            tot_f = max(tot_f, est_total_frames, curr_f, 1)
+                            now = time.perf_counter()
+                            should_emit = False
+                            with prog_lock:
+                                if curr_f > prog_state["last_frame"]:
+                                    prog_state["last_frame"] = curr_f
+                                if (now - prog_state["last_emit"]) >= 0.5 or curr_f >= tot_f:
+                                    prog_state["last_emit"] = now
+                                    should_emit = True
+                            if should_emit:
+                                _emit_progress(
+                                    build_progress_payload(
+                                        stage="Codificando IAV1",
+                                        current_frame=curr_f,
+                                        total_frames=tot_f,
+                                        elapsed_sec=now - t_start,
+                                        stage_elapsed_sec=now - t_encode_start,
+                                        fps_override=parsed.get("fps"),
+                                    )
+                                )
+                finally:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+
+            t_svt_out = threading.Thread(
+                target=_drain_svt_stream,
+                args=(enc_proc.stdout, svt_out_fh),
+                name="iav1-svt-stdout",
+                daemon=True,
+            )
+            t_svt_err = threading.Thread(
+                target=_drain_svt_stream,
+                args=(enc_proc.stderr, svt_err_fh),
+                name="iav1-svt-stderr",
+                daemon=True,
+            )
+            t_svt_out.start()
+            t_svt_err.start()
 
             def _produce_y4m(emit: Callable[[Any], bool], cancel: threading.Event) -> None:
                 if first_y4m_chunk and not emit(first_y4m_chunk):
@@ -638,6 +825,8 @@ def encode_video(
                         pass
 
             enc_rc = enc_proc.wait()
+            t_svt_out.join(timeout=2.0)
+            t_svt_err.join(timeout=2.0)
             dec_stderr = dec_proc.stderr.read() if dec_proc.stderr else b""
             if dec_proc.stderr:
                 dec_proc.stderr.close()
@@ -655,6 +844,15 @@ def encode_video(
             )
 
         # Mux final output (or copy IVF directly if user asked for .ivf)
+        _emit_progress(
+            build_progress_payload(
+                stage="Muxing",
+                current_frame=est_total_frames,
+                total_frames=est_total_frames,
+                elapsed_sec=time.perf_counter() - t_start,
+                percent_override=99.0,
+            )
+        )
         if out_path.suffix.lower() == ".ivf":
             shutil.copy2(encoded_ivf, out_path)
         else:
@@ -689,10 +887,17 @@ def encode_video(
 
     elapsed = max(time.perf_counter() - t_start, 1e-6)
     size_bytes = out_path.stat().st_size
-    frames = frames_analyzed or stream_info.nb_frames or max(
-        1, int(round(stream_info.duration_sec * stream_info.fps))
-    )
+    frames = frames_analyzed or stream_info.nb_frames or est_total_frames
     duration = stream_info.duration_sec or (frames / max(stream_info.fps, 1.0))
+    _emit_progress(
+        build_progress_payload(
+            stage="Muxing",
+            current_frame=frames,
+            total_frames=frames,
+            elapsed_sec=elapsed,
+            percent_override=100.0,
+        )
+    )
 
     return EncodeResult(
         input_path=str(in_path),

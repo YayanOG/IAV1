@@ -1,5 +1,29 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "repository": "YayanOG/IAV1",
-  "models": []
+  "models": [
+    {
+      "id": "v0.2-general",
+      "version": "v0.2",
+      "codename": "General",
+      "specialty": "general",
+      "display_name": "IAV1 General v0.2",
+      "filename": "iav1_perceptual_v02.onnx",
+      "aliases": [
+        "models/iav1_perceptual_v02.onnx",
+        "iav1_perceptual_v02.onnx"
+      ],
+      "sha256": "444322d36188654c85fb36fbc2b830b20588c69c110f51425f34b79a20c492d1",
+      "size_bytes": 656393,
+      "created_at": "2026-12-10T00:00:00Z",
+      "metrics": {
+        "best_val_loss": null,
+        "epoch": null,
+        "round_idx": null
+      },
+      "notes": "Modelo perceptual base IAV1 General v0.2 (SDR/HDR10/HLG 10-bit). Arquitectura preparada para futuras especialidades.",
+      "github_release_tag": "v0.2",
+      "download_url": "https://github.com/YayanOG/IAV1/releases/download/v0.2/iav1_perceptual_v02.onnx"
+    }
+  ]
 }

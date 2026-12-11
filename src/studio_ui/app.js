@@ -9,7 +9,7 @@
     activeBench: null,
     modelsCatalog: null,
     selectedModelPath: "",
-    selectedModelName: "Latest (En entrenamiento)",
+    selectedModelName: "IAV1 General v0.2",
     lastPackagedNotes: "",
     presets: [],
     activePresetId: "",
@@ -51,6 +51,23 @@
       throw new Error(data.error || `Error HTTP ${resp.status}`);
     }
     return data;
+  }
+
+  async function pickNativeFilePath(opts = {}) {
+    const mode = opts.mode || "open";
+    const initialDir = opts.initial_dir || null;
+    const defaultName = opts.default_name || null;
+    const title = opts.title || null;
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.pick_file === "function") {
+      try {
+        const chosen = await window.pywebview.api.pick_file(mode, initialDir, defaultName, title);
+        return chosen || null;
+      } catch {
+        // Fallback to HTTP picker
+      }
+    }
+    const res = await api("/api/pick-file", "POST", opts);
+    return res.path || null;
   }
 
   function escapeHtml(text) {
@@ -147,7 +164,7 @@
     if (!sel) return;
     state.selectedModelPath = sel.value || "";
     const opt = sel.options[sel.selectedIndex];
-    state.selectedModelName = opt ? opt.dataset.label || opt.textContent : "Latest (En entrenamiento)";
+    state.selectedModelName = opt ? opt.dataset.label || opt.textContent : "IAV1 General v0.2";
     const exists = opt ? opt.dataset.exists === "true" : false;
 
     const badge = $("model-badge");
@@ -168,27 +185,36 @@
       const prevVal = state.selectedModelPath || sel.value;
       sel.innerHTML = "";
 
-      const latestOpt = document.createElement("option");
-      latestOpt.value = active.local_path || "";
-      latestOpt.textContent = active.local_exists
-        ? `Latest (En entrenamiento) · ${active.size_mb} MB`
-        : "Latest (ONNX no encontrado)";
-      latestOpt.dataset.label = `Latest (${active.filename || "iav1_perceptual_v02.onnx"})`;
-      latestOpt.dataset.exists = active.local_exists ? "true" : "false";
-      latestOpt.title = active.local_exists
-        ? `${active.filename} (${active.size_mb} MB) · Actualizado: ${active.updated_display || ""}`
-        : `No encontrado: ${active.local_path || ""}`;
-      sel.appendChild(latestOpt);
+      const addedLabels = new Set();
 
+      // Published / stable models first (e.g. IAV1 General v0.2) without raw .onnx names
       for (const rel of releases) {
         if (!rel.local_exists) continue;
+        const cleanLabel = rel.display_name || "IAV1 General v0.2";
         const opt = document.createElement("option");
         opt.value = rel.local_path;
-        opt.textContent = `${rel.display_name} (${rel.size_mb} MB)`;
-        opt.dataset.label = rel.display_name;
+        opt.textContent = cleanLabel;
+        opt.dataset.label = cleanLabel;
         opt.dataset.exists = "true";
-        opt.title = `${rel.filename} · SHA-256: ${(rel.sha256 || "").slice(0, 12)}`;
+        opt.title = `${cleanLabel} (${rel.size_mb} MB)`;
         sel.appendChild(opt);
+        addedLabels.add(cleanLabel);
+      }
+
+      // Active dev model if checkpoint exists (IAV1 General (Dev)) or fallback if no releases
+      if (active.is_dev || sel.options.length === 0) {
+        const activeLabel = active.display_name || (active.is_dev ? "IAV1 General (Dev)" : "IAV1 General v0.2");
+        if (!addedLabels.has(activeLabel)) {
+          const devOpt = document.createElement("option");
+          devOpt.value = active.local_path || "";
+          devOpt.textContent = active.local_exists ? activeLabel : `${activeLabel} (No encontrado)`;
+          devOpt.dataset.label = activeLabel;
+          devOpt.dataset.exists = active.local_exists ? "true" : "false";
+          devOpt.title = active.local_exists
+            ? `${activeLabel} (${active.size_mb} MB) · Actualizado: ${active.updated_display || ""}`
+            : `Modelo no encontrado`;
+          sel.appendChild(devOpt);
+        }
       }
 
       if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
@@ -198,9 +224,10 @@
 
       const activeMeta = $("active-model-meta");
       if (activeMeta) {
+        const label = active.display_name || "IAV1 General v0.2";
         activeMeta.textContent = active.local_exists
-          ? `${active.filename} · ${active.size_mb} MB · ${active.updated_display || ""}`
-          : `No encontrado (${active.filename || "iav1_perceptual_v02.onnx"})`;
+          ? `${label} · ${active.size_mb} MB · ${active.updated_display || ""}`
+          : `${label} (No encontrado)`;
       }
 
       renderReleasesList(releases);
@@ -1187,7 +1214,7 @@
   function startPolling() {
     if (state.pollTimer) return;
     pollJobStatus();
-    state.pollTimer = setInterval(pollJobStatus, 900);
+    state.pollTimer = setInterval(pollJobStatus, 500);
   }
 
   function stopPolling() {
@@ -1197,9 +1224,35 @@
     }
   }
 
+  function formatInt(val) {
+    return Math.max(0, Math.round(Number(val) || 0)).toLocaleString("en-US");
+  }
+
+  function formatLiveProgressLine(st) {
+    const pct = Number(st.percent ?? st.progress ?? 0);
+    const curr = Number(st.current_frame || 0);
+    const total = Number(st.total_frames || 0);
+    const fps = Number(st.fps || 0);
+    const elapsed = Number(st.elapsed_sec || 0);
+    const eta = st.eta_sec;
+
+    const parts = [`${pct.toFixed(1)} %`];
+    if (total > 0) {
+      parts.push(`Frame ${formatInt(curr)} / ${formatInt(total)}`);
+    }
+    if (fps > 0) {
+      parts.push(`${fps.toFixed(1)} fps`);
+    }
+    parts.push(formatSec(elapsed));
+    if (eta !== null && eta !== undefined && Number.isFinite(Number(eta))) {
+      parts.push(`Restante: ~${formatSec(eta)}`);
+    }
+    return parts.join(" • ");
+  }
+
   async function pollJobStatus() {
     try {
-      const st = await api("/api/job/status");
+      const st = await api("/api/status");
       const running = st.status === "running";
 
       $("btn-stop-job").disabled = !running;
@@ -1207,15 +1260,23 @@
       $("btn-run-benchmark").disabled = running;
 
       const prog = $("job-progress");
-      if (running && st.indeterminate) {
+      const pctVal = Number(st.percent ?? st.progress ?? 0);
+      if (running && st.indeterminate && pctVal <= 0) {
         prog.removeAttribute("value");
       } else {
-        prog.value = Number(st.progress || 0);
+        prog.value = pctVal;
       }
 
       $("job-stage-text").textContent = st.stage || "Listo";
-      $("job-elapsed-text").textContent =
-        st.elapsed_sec && st.status !== "idle" ? `${st.elapsed_sec.toFixed(1)}s` : "";
+      if (running && !st.indeterminate && (st.total_frames > 0 || pctVal > 0)) {
+        $("job-elapsed-text").textContent = formatLiveProgressLine(st);
+      } else if (running && st.elapsed_sec) {
+        $("job-elapsed-text").textContent = formatSec(st.elapsed_sec);
+      } else if (st.status !== "idle" && st.elapsed_sec) {
+        $("job-elapsed-text").textContent = `100.0 % • ${formatSec(st.elapsed_sec)}`;
+      } else {
+        $("job-elapsed-text").textContent = "";
+      }
 
       if (st.logs && st.logs.length) {
         const logEl = $("job-log-output");
@@ -1501,8 +1562,8 @@
 
     $("btn-open-video").addEventListener("click", async () => {
       try {
-        const res = await api("/api/pick-file", "POST", { mode: "open" });
-        if (res.path) await loadSourceVideo(res.path);
+        const chosen = await pickNativeFilePath({ mode: "open" });
+        if (chosen) await loadSourceVideo(chosen);
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -1702,13 +1763,13 @@
     });
     $("btn-sub-import").addEventListener("click", async () => {
       try {
-        const res = await api("/api/pick-file", "POST", { mode: "subtitle" });
-        if (res.path) {
+        const chosen = await pickNativeFilePath({ mode: "subtitle" });
+        if (chosen) {
           if (state.subtitleTracks === null) state.subtitleTracks = [];
           state.subtitleTracks.push({
             source_type: "external",
             source_index: 0,
-            file_path: res.path,
+            file_path: chosen,
             forced: false,
             default: false,
             burn_in: false,
@@ -1815,9 +1876,9 @@
       try {
         const cur = $("output-path").value.trim();
         const defName = cur ? cur.split(/[\\/]/).pop() : "output_iav1.mkv";
-        const res = await api("/api/pick-file", "POST", { mode: "save", default_name: defName });
-        if (res.path) {
-          $("output-path").value = res.path;
+        const chosen = await pickNativeFilePath({ mode: "save", default_name: defName });
+        if (chosen) {
+          $("output-path").value = chosen;
           updateEncodeSummary();
         }
       } catch (err) {
@@ -1882,10 +1943,10 @@
     // Benchmark & Compare bindings (100% preserved)
     $("btn-bench-browse").addEventListener("click", async () => {
       try {
-        const res = await api("/api/pick-file", "POST", { mode: "open", title: "Elegir video para Benchmark" });
-        if (res.path) {
-          await loadSourceVideo(res.path);
-          $("bench-clip-select").value = res.path;
+        const chosen = await pickNativeFilePath({ mode: "open", title: "Elegir video para Benchmark" });
+        if (chosen) {
+          await loadSourceVideo(chosen);
+          $("bench-clip-select").value = chosen;
         }
       } catch (err) {
         showToast(err.message, "error");
@@ -1894,12 +1955,12 @@
 
     const pickCompareVideo = async (selectId, title) => {
       try {
-        const res = await api("/api/pick-file", "POST", { mode: "open", title });
-        if (res.path) {
-          const name = res.path.split(/[\\/]/).pop();
-          state.recentVideos.unshift({ label: `Seleccionado (${name})`, path: res.path });
+        const chosen = await pickNativeFilePath({ mode: "open", title });
+        if (chosen) {
+          const name = chosen.split(/[\\/]/).pop();
+          state.recentVideos.unshift({ label: `Seleccionado (${name})`, path: chosen });
           refreshVideoSelectors();
-          $(selectId).value = res.path;
+          $(selectId).value = chosen;
         }
       } catch (err) {
         showToast(err.message, "error");

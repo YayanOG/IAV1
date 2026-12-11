@@ -31,6 +31,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from src import __version__ as IAV1_VERSION
 from src.color_hdr.inspector import ColorInfo, HDRFormat, inspect_media
+from src.encoder.svt_av1 import (
+    build_progress_payload,
+    iter_unbuffered_lines,
+    parse_ffmpeg_progress_line,
+    parse_svt_progress_line,
+)
 from src.models_registry import (
     DEFAULT_CHECKPOINT_PATH,
     DEFAULT_MANIFEST_PATH,
@@ -84,48 +90,16 @@ _TEXT_SUB_CODECS = {
 
 FACTORY_PRESETS: List[Dict[str, Any]] = [
     {
-        "id": "factory_iav1_1080p_anime",
-        "name": "IAV1 1080p Anime",
+        "id": "factory_iav1_general",
+        "name": "IAV1 General",
         "category": "Fábrica IAV1",
         "builtin": True,
-        "description": "10-bit IAV1 Neural equilibrado para animación 1080p en MKV con audio/subtítulos passthru.",
+        "description": "Default universal: MKV 10-bit, Preset 6, CRF 24. Conserva resolución, FPS, SDR/HDR10/HLG y pistas originales.",
         "config": {
             "engine": "iav1_neural",
             "mode": "vod",
             "preset": 6,
-            "crf": 26,
-            "bit_depth": 10,
-            "device": "auto",
-            "range_mode": "full",
-            "options": {
-                "container": "mkv",
-                "web_optimized": False,
-                "preserve_metadata": True,
-                "resolution_limit": "1080p",
-                "keep_aspect": True,
-                "deinterlace": "off",
-                "denoise": "off",
-                "sharpen": "off",
-                "deblock": "off",
-                "fps_mode": "same",
-                "fps_pacing": "cfr",
-                "tune": "vq",
-                "fast_decode": 0,
-                "create_chapters": True,
-            },
-        },
-    },
-    {
-        "id": "factory_iav1_4k_hdr10_archive",
-        "name": "IAV1 4K HDR10 Archivo",
-        "category": "Fábrica IAV1",
-        "builtin": True,
-        "description": "Máxima fidelidad 4K 10-bit preservando metadatos HDR10/HLG, capítulos y pistas originales.",
-        "config": {
-            "engine": "iav1_neural",
-            "mode": "vod",
-            "preset": 4,
-            "crf": 22,
+            "crf": 24,
             "bit_depth": 10,
             "device": "auto",
             "range_mode": "full",
@@ -148,16 +122,80 @@ FACTORY_PRESETS: List[Dict[str, Any]] = [
         },
     },
     {
-        "id": "factory_iav1_quick_15s",
-        "name": "IAV1 Prueba Rápida 15s",
+        "id": "factory_iav1_max_fidelity",
+        "name": "IAV1 Máxima Fidelidad",
         "category": "Fábrica IAV1",
         "builtin": True,
-        "description": "Fragmento rápido de 0 a 15 segundos en Preset 8 CRF 30 para validar calidad al instante.",
+        "description": "Máxima preservación perceptual: MKV 10-bit, Preset 4, CRF 18. Resolución, FPS, HDR y pistas en Passthru.",
+        "config": {
+            "engine": "iav1_neural",
+            "mode": "vod",
+            "preset": 4,
+            "crf": 18,
+            "bit_depth": 10,
+            "device": "auto",
+            "range_mode": "full",
+            "options": {
+                "container": "mkv",
+                "web_optimized": False,
+                "preserve_metadata": True,
+                "resolution_limit": "none",
+                "keep_aspect": True,
+                "deinterlace": "off",
+                "denoise": "off",
+                "sharpen": "off",
+                "deblock": "off",
+                "fps_mode": "same",
+                "fps_pacing": "cfr",
+                "tune": "auto",
+                "fast_decode": 0,
+                "create_chapters": True,
+            },
+        },
+    },
+    {
+        "id": "factory_iav1_fast",
+        "name": "IAV1 Rápido",
+        "category": "Fábrica IAV1",
+        "builtin": True,
+        "description": "Alta velocidad con guía perceptual: MKV 10-bit, Preset 8, CRF 26. Sin escalado y pistas en Passthru.",
         "config": {
             "engine": "iav1_neural",
             "mode": "vod",
             "preset": 8,
-            "crf": 30,
+            "crf": 26,
+            "bit_depth": 10,
+            "device": "auto",
+            "range_mode": "full",
+            "options": {
+                "container": "mkv",
+                "web_optimized": False,
+                "preserve_metadata": True,
+                "resolution_limit": "none",
+                "keep_aspect": True,
+                "deinterlace": "off",
+                "denoise": "off",
+                "sharpen": "off",
+                "deblock": "off",
+                "fps_mode": "same",
+                "fps_pacing": "cfr",
+                "tune": "auto",
+                "fast_decode": 0,
+                "create_chapters": True,
+            },
+        },
+    },
+    {
+        "id": "factory_iav1_test_15s",
+        "name": "IAV1 Prueba 15s",
+        "category": "Fábrica IAV1",
+        "builtin": True,
+        "description": "Evaluación rápida de 0 a 15 s en configuración IAV1 General (MKV, Preset 6, CRF 24).",
+        "config": {
+            "engine": "iav1_neural",
+            "mode": "vod",
+            "preset": 6,
+            "crf": 24,
             "bit_depth": 10,
             "device": "auto",
             "range_mode": "seconds",
@@ -169,67 +207,15 @@ FACTORY_PRESETS: List[Dict[str, Any]] = [
                 "preserve_metadata": True,
                 "resolution_limit": "none",
                 "keep_aspect": True,
+                "deinterlace": "off",
+                "denoise": "off",
+                "sharpen": "off",
+                "deblock": "off",
                 "fps_mode": "same",
                 "fps_pacing": "cfr",
                 "tune": "auto",
                 "fast_decode": 0,
                 "create_chapters": True,
-            },
-        },
-    },
-    {
-        "id": "factory_iav1_web_mp4_1080p",
-        "name": "IAV1 Web MP4 1080p",
-        "category": "Fábrica IAV1",
-        "builtin": True,
-        "description": "MP4 AV1 10-bit optimizado para web (+faststart) con límite 1080p y decodificación rápida.",
-        "config": {
-            "engine": "iav1_neural",
-            "mode": "vod",
-            "preset": 6,
-            "crf": 28,
-            "bit_depth": 10,
-            "device": "auto",
-            "range_mode": "full",
-            "options": {
-                "container": "mp4",
-                "web_optimized": True,
-                "preserve_metadata": True,
-                "resolution_limit": "1080p",
-                "keep_aspect": True,
-                "fps_mode": "same",
-                "fps_pacing": "cfr",
-                "tune": "vq",
-                "fast_decode": 1,
-                "create_chapters": True,
-            },
-        },
-    },
-    {
-        "id": "factory_iav1_live_6mbps",
-        "name": "IAV1 Live Streaming 6Mbps",
-        "category": "Fábrica IAV1",
-        "builtin": True,
-        "description": "Modo Live CBR 6000 kbps en Preset 9 con fast-decode para transmisión en tiempo real.",
-        "config": {
-            "engine": "iav1_neural",
-            "mode": "live",
-            "preset": 9,
-            "bitrate": 6000,
-            "bit_depth": 10,
-            "device": "auto",
-            "range_mode": "full",
-            "options": {
-                "container": "mkv",
-                "web_optimized": False,
-                "preserve_metadata": True,
-                "resolution_limit": "1080p",
-                "keep_aspect": True,
-                "fps_mode": "same",
-                "fps_pacing": "cfr",
-                "tune": "vq",
-                "fast_decode": 1,
-                "create_chapters": False,
             },
         },
     },
@@ -293,7 +279,7 @@ def get_model_info(model_path: Path = DEFAULT_MODEL_PATH) -> Dict[str, Any]:
         "size_mb": round(stat.st_size / (1024 * 1024), 2),
         "updated_utc": mtime_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "updated_display": mtime_local.strftime("%Y-%m-%d %H:%M"),
-        "status_label": "IAV1 v0.2 listo",
+        "status_label": "IAV1 General v0.2 listo",
     }
 
 
@@ -1459,6 +1445,132 @@ def pick_native_folder(
             root.destroy()
 
 
+def _terminate_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Cleanly terminate a subprocess and all of its child processes (FFmpeg/SVT-AV1)."""
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=5.0,
+                check=False,
+            )
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+            return
+        except Exception:
+            pass
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+    except OSError:
+        pass
+
+
+class StudioDesktopApi:
+    """JS-exposed native desktop API for pywebview file/folder dialogs with tkinter fallback."""
+
+    def __init__(self) -> None:
+        self._window: Any = None
+
+    def attach_window(self, window: Any) -> None:
+        self._window = window
+
+    def pick_file(
+        self,
+        mode: str = "open",
+        initial_dir: Optional[str] = None,
+        default_name: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> Optional[str]:
+        if self._window is not None:
+            try:
+                import webview  # type: ignore[import-not-found]
+
+                init_dir = initial_dir if (initial_dir and Path(initial_dir).is_dir()) else str(PROJECT_ROOT)
+                dlg_enum = getattr(webview, "FileDialog", None)
+                if mode == "save":
+                    dlg_type = dlg_enum.SAVE if dlg_enum is not None else getattr(webview, "SAVE_DIALOG", 30)
+                    res = self._window.create_file_dialog(
+                        dlg_type,
+                        directory=init_dir,
+                        save_filename=default_name or "output_iav1.mkv",
+                        file_types=(
+                            "Matroska (*.mkv)",
+                            "MP4 (*.mp4)",
+                            "WebM (*.webm)",
+                            "IVF (*.ivf)",
+                        ),
+                    )
+                elif mode == "subtitle":
+                    dlg_type = dlg_enum.OPEN if dlg_enum is not None else getattr(webview, "OPEN_DIALOG", 10)
+                    res = self._window.create_file_dialog(
+                        dlg_type,
+                        directory=init_dir,
+                        allow_multiple=False,
+                        file_types=(
+                            "Subtítulos (*.srt;*.ass;*.ssa;*.vtt)",
+                            "Todos los archivos (*.*)",
+                        ),
+                    )
+                else:
+                    dlg_type = dlg_enum.OPEN if dlg_enum is not None else getattr(webview, "OPEN_DIALOG", 10)
+                    res = self._window.create_file_dialog(
+                        dlg_type,
+                        directory=init_dir,
+                        allow_multiple=False,
+                        file_types=(
+                            "Videos compatibles (*.mkv;*.mp4;*.mov;*.y4m;*.avi;*.webm;*.ts;*.m2ts;*.ivf)",
+                            "Todos los archivos (*.*)",
+                        ),
+                    )
+                if isinstance(res, (list, tuple)):
+                    chosen = res[0] if res else None
+                else:
+                    chosen = res
+                return str(Path(chosen)) if chosen else None
+            except Exception:
+                pass
+        return pick_native_file(
+            mode=mode,
+            initial_dir=initial_dir,
+            default_name=default_name,
+            title=title,
+        )
+
+    def pick_folder(
+        self,
+        initial_dir: Optional[str] = None,
+        title: Optional[str] = None,
+    ) -> Optional[str]:
+        if self._window is not None:
+            try:
+                import webview  # type: ignore[import-not-found]
+
+                init_dir = initial_dir if (initial_dir and Path(initial_dir).is_dir()) else str(PROJECT_ROOT)
+                dlg_enum = getattr(webview, "FileDialog", None)
+                dlg_type = dlg_enum.FOLDER if dlg_enum is not None else getattr(webview, "FOLDER_DIALOG", 20)
+                res = self._window.create_file_dialog(dlg_type, directory=init_dir)
+                if isinstance(res, (list, tuple)):
+                    chosen = res[0] if res else None
+                else:
+                    chosen = res
+                return str(Path(chosen)) if chosen else None
+            except Exception:
+                pass
+        return pick_native_folder(initial_dir=initial_dir, title=title)
+
+
 def open_folder_in_explorer(folder: Path) -> str:
     """Create folder if needed and open it in the native OS file explorer."""
     target = Path(folder)
@@ -1513,7 +1625,12 @@ class StudioJobManager:
             "job_id": None,
             "job_type": None,
             "stage": "Listo",
-            "progress": 0,
+            "progress": 0.0,
+            "percent": 0.0,
+            "current_frame": 0,
+            "total_frames": 0,
+            "fps": 0.0,
+            "eta_sec": None,
             "indeterminate": False,
             "elapsed_sec": 0.0,
             "started_at": None,
@@ -1562,8 +1679,13 @@ class StudioJobManager:
                 "status": "running",
                 "job_id": job_id,
                 "job_type": "encode",
-                "stage": "Preparando codificación...",
-                "progress": 5,
+                "stage": "Decodificando + IA",
+                "progress": 0.0,
+                "percent": 0.0,
+                "current_frame": 0,
+                "total_frames": 0,
+                "fps": 0.0,
+                "eta_sec": None,
                 "indeterminate": True,
                 "elapsed_sec": 0.0,
                 "started_at": time.time(),
@@ -1592,7 +1714,12 @@ class StudioJobManager:
                 "job_id": job_id,
                 "job_type": "benchmark",
                 "stage": "Preparando benchmark AV1 vs IAV1...",
-                "progress": 5,
+                "progress": 0.0,
+                "percent": 0.0,
+                "current_frame": 0,
+                "total_frames": 0,
+                "fps": 0.0,
+                "eta_sec": None,
                 "indeterminate": True,
                 "elapsed_sec": 0.0,
                 "started_at": time.time(),
@@ -1613,14 +1740,7 @@ class StudioJobManager:
             if self._state["status"] == "running":
                 self._state["stage"] = "Deteniendo proceso..."
         if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            except OSError:
-                pass
+            _terminate_process_tree(proc)
         return self.get_status()
 
     def _maybe_trim(self, payload: Dict[str, Any]) -> Tuple[Path, Optional[Path]]:
@@ -1669,8 +1789,14 @@ class StudioJobManager:
             cmd = build_encode_command(run_params, iav1_exe=self.iav1_exe)
 
             with self._lock:
-                self._state["stage"] = "Codificando con IAV1..."
-                self._state["progress"] = 20
+                self._state["stage"] = "Decodificando + IA"
+                self._state["progress"] = 0.0
+                self._state["percent"] = 0.0
+                self._state["current_frame"] = 0
+                self._state["total_frames"] = 0
+                self._state["fps"] = 0.0
+                self._state["eta_sec"] = None
+                self._state["indeterminate"] = True
 
             rc = self._run_subprocess(cmd)
             if self._cancel_requested:
@@ -1784,6 +1910,24 @@ class StudioJobManager:
                     error=str(exc),
                 )
 
+    def _apply_progress_update(self, prog: Dict[str, Any]) -> None:
+        """Apply a structured live-progress update onto job state."""
+        pct = float(prog.get("percent", 0.0) or 0.0)
+        curr = int(prog.get("current_frame", 0) or 0)
+        total = int(prog.get("total_frames", 0) or 0)
+        fps = float(prog.get("fps", 0.0) or 0.0)
+        eta = prog.get("eta_sec")
+        stage = str(prog.get("stage") or self._state.get("stage") or "Codificando IAV1")
+        with self._lock:
+            self._state["stage"] = stage
+            self._state["progress"] = round(pct, 1)
+            self._state["percent"] = round(pct, 1)
+            self._state["current_frame"] = curr
+            self._state["total_frames"] = total
+            self._state["fps"] = round(fps, 1)
+            self._state["eta_sec"] = round(float(eta), 1) if eta is not None else None
+            self._state["indeterminate"] = False
+
     def _run_subprocess(self, cmd: List[str]) -> int:
         with self._lock:
             self._state["command"] = cmd
@@ -1798,10 +1942,7 @@ class StudioJobManager:
             cwd=str(PROJECT_ROOT),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
+            bufsize=0,
             env=env,
             creationflags=creationflags,
         )
@@ -1810,12 +1951,41 @@ class StudioJobManager:
 
         assert proc.stdout is not None
         try:
-            for line in proc.stdout:
+            for line in iter_unbuffered_lines(proc.stdout):
+                if line.startswith("[IAV1_PROGRESS]"):
+                    raw_json = line[len("[IAV1_PROGRESS]") :].strip()
+                    try:
+                        prog = json.loads(raw_json)
+                        if isinstance(prog, dict):
+                            self._apply_progress_update(prog)
+                    except json.JSONDecodeError:
+                        pass
+                    continue
+
+                parsed = parse_svt_progress_line(line) or parse_ffmpeg_progress_line(line)
+                if parsed is not None:
+                    with self._lock:
+                        started = self._state.get("started_at") or time.time()
+                        known_total = int(self._state.get("total_frames") or 0)
+                    tot = int(parsed.get("total_frames") or known_total or parsed["current_frame"] or 1)
+                    self._apply_progress_update(
+                        build_progress_payload(
+                            stage="Codificando IAV1",
+                            current_frame=int(parsed["current_frame"]),
+                            total_frames=tot,
+                            elapsed_sec=max(0.0, time.time() - started),
+                            fps_override=parsed.get("fps"),
+                        )
+                    )
+                    continue
+
                 self._append_log(line)
                 if "Encode Complete" in line:
                     with self._lock:
-                        self._state["progress"] = 95
-                        self._state["stage"] = "Finalizando archivo..."
+                        self._state["progress"] = 99.0
+                        self._state["percent"] = 99.0
+                        self._state["stage"] = "Muxing"
+                        self._state["indeterminate"] = False
             rc = proc.wait()
         finally:
             proc.stdout.close()
@@ -1833,7 +2003,9 @@ class StudioJobManager:
                 self._state.update(
                     status="completed",
                     stage="Codificación completada",
-                    progress=100,
+                    progress=100.0,
+                    percent=100.0,
+                    eta_sec=0.0,
                     indeterminate=False,
                     elapsed_sec=elapsed,
                     result=res,
@@ -2078,6 +2250,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_file(self.server.ui_dir / rel)
             return
 
+        if path.startswith("/assets/"):
+            rel = path[len("/assets/") :]
+            if not _SAFE_FILENAME_RE.match(rel):
+                self._send_json({"error": "Nombre de recurso inválido"}, status=HTTPStatus.BAD_REQUEST)
+                return
+            self._send_file(PROJECT_ROOT / "assets" / rel)
+            return
+
         if path.startswith("/api/frame/"):
             fname = path[len("/api/frame/") :]
             if not _SAFE_FILENAME_RE.match(fname) or not fname.endswith(".png"):
@@ -2131,6 +2311,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     active_model_path=self.server.model_path,
                     releases_dir=self.server.releases_dir,
                     manifest_path=self.server.manifest_path,
+                    checkpoint_path=self.server.checkpoint_path,
                 )
             )
             return
@@ -2146,7 +2327,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if path == "/api/job/status":
+        if path in {"/api/job/status", "/api/status"}:
             self._send_json(self.server.job_manager.get_status())
             return
 
@@ -2396,15 +2577,105 @@ def find_app_browser() -> Optional[Path]:
     return None
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="IAV1 Studio local desktop server.")
+def launch_studio_window(
+    url: str,
+    server: StudioServer,
+    *,
+    use_browser: bool = False,
+    webview_module: Any = None,
+    server_thread: Optional[threading.Thread] = None,
+) -> str:
+    """Launch IAV1 Studio Pro in native pywebview desktop mode (or manual --browser fallback).
+
+    Returns ``"desktop"`` or ``"browser"`` indicating the active launcher mode.
+    """
+    if not use_browser:
+        wv = webview_module
+        if wv is None:
+            try:
+                import webview as _wv  # type: ignore[import-not-found]
+
+                wv = _wv
+            except ImportError:
+                wv = None
+
+        if wv is not None:
+            desktop_api = StudioDesktopApi()
+            window = wv.create_window(
+                "IAV1 Studio Pro",
+                url,
+                js_api=desktop_api,
+                width=1380,
+                height=860,
+                min_size=(1060, 700),
+                background_color="#000000",
+            )
+            desktop_api.attach_window(window)
+
+            def _on_closed() -> None:
+                server.job_manager.cancel()
+
+            events = getattr(window, "events", None)
+            closed_event = getattr(events, "closed", None) if events is not None else None
+            if closed_event is not None:
+                try:
+                    closed_event += _on_closed
+                except Exception:
+                    pass
+
+            wv.start()
+            return "desktop"
+
+    # Manual --browser fallback (or when pywebview is unavailable)
+    browser = find_app_browser()
+    if browser is not None:
+        with tempfile.TemporaryDirectory(prefix="iav1_studio_profile_") as profile_dir:
+            proc = subprocess.Popen(
+                [
+                    str(browser),
+                    f"--app={url}",
+                    f"--user-data-dir={profile_dir}",
+                    "--window-size=1380,860",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ]
+            )
+            proc.wait()
+    else:
+        webbrowser.open(url)
+        print(f"IAV1 Studio Pro disponible en {url} (Ctrl+C para salir)")
+        while server_thread is None or server_thread.is_alive():
+            time.sleep(0.5)
+    return "browser"
+
+
+def build_studio_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="IAV1 Studio Pro — Native Desktop App.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0, help="0 selects an automatic free port.")
-    parser.add_argument(
-        "--launch-app",
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--desktop",
         action="store_true",
-        help="Open Edge/Chrome in dedicated --app window and exit when closed.",
+        help="Abrir ventana nativa de escritorio con pywebview (modo por defecto).",
     )
+    mode_group.add_argument(
+        "--browser",
+        action="store_true",
+        help="Fallback manual: abrir en navegador externo si pywebview no está disponible.",
+    )
+    mode_group.add_argument(
+        "--server-only",
+        action="store_true",
+        help="Ejecutar solo el servidor HTTP local sin abrir ventana.",
+    )
+    # Legacy alias kept for backward compatibility
+    parser.add_argument("--launch-app", action="store_true", help=argparse.SUPPRESS)
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = build_studio_arg_parser()
     args = parser.parse_args(argv)
 
     cleanup_directory(DEFAULT_FRAMES_DIR, keep_latest=0)
@@ -2416,30 +2687,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     server_thread.start()
 
     try:
-        if args.launch_app:
-            browser = find_app_browser()
-            if browser is not None:
-                with tempfile.TemporaryDirectory(prefix="iav1_studio_profile_") as profile_dir:
-                    proc = subprocess.Popen(
-                        [
-                            str(browser),
-                            f"--app={url}",
-                            f"--user-data-dir={profile_dir}",
-                            "--window-size=1280,860",
-                            "--no-first-run",
-                            "--no-default-browser-check",
-                        ]
-                    )
-                    proc.wait()
-            else:
-                webbrowser.open(url)
-                print(f"IAV1 Studio disponible en {url} (Ctrl+C para salir)")
-                while server_thread.is_alive():
-                    time.sleep(0.5)
-        else:
-            print(f"IAV1 Studio server listening at {url}")
+        if args.server_only:
+            print(f"IAV1 Studio Pro server listening at {url}")
             while server_thread.is_alive():
                 time.sleep(0.5)
+        else:
+            launch_studio_window(
+                url,
+                server,
+                use_browser=bool(args.browser),
+                server_thread=server_thread,
+            )
     except KeyboardInterrupt:
         pass
     finally:

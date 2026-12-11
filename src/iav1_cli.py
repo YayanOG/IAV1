@@ -77,6 +77,10 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         if getattr(args, "options_json", None)
         else None
     )
+
+    def _emit_cli_progress(info: dict) -> None:
+        print(f"[IAV1_PROGRESS] {json.dumps(info, ensure_ascii=False)}", flush=True)
+
     res = encode_video(
         input_path=args.input,
         output_path=args.output,
@@ -93,6 +97,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         model_path=args.model_path,
         encode_options=encode_options,
         hwaccel=args.hwaccel,
+        progress_callback=_emit_cli_progress,
     )
     print(f"IAV1 Encode Complete ({res.mode} | {res.encoder_backend})")
     print("-" * 64)

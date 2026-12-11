@@ -47,7 +47,7 @@ def test_model_info_present_and_missing(tmp_path: Path) -> None:
     assert info_present["exists"] is True
     assert info_present["size_mb"] == 2.0
     assert info_present["updated_utc"] is not None
-    assert info_present["status_label"] == "IAV1 v0.2 listo"
+    assert info_present["status_label"] == "IAV1 General v0.2 listo"
 
 
 def test_build_encode_command_matches_real_iav1_cli() -> None:
@@ -246,7 +246,7 @@ def test_http_endpoints_model_info_and_probe(tmp_path: Path, monkeypatch: pytest
         status, model_data = _http_json(f"{base}/api/model-info")
         assert status == 200
         assert model_data["exists"] is True
-        assert model_data["status_label"] == "IAV1 v0.2 listo"
+        assert model_data["status_label"] == "IAV1 General v0.2 listo"
 
         status, probe_data = _http_json(
             f"{base}/api/probe",
@@ -601,7 +601,7 @@ def test_http_queue_presets_and_extended_probe(tmp_path: Path, monkeypatch: pyte
         # Presets CRUD
         st, p0 = _http_json(f"{base}/api/presets")
         assert st == 200
-        assert any(p["name"] == "IAV1 1080p Anime" for p in p0["presets"])
+        assert any(p["name"] == "IAV1 General" for p in p0["presets"])
 
         st, p_save = _http_json(
             f"{base}/api/presets/save",
@@ -613,7 +613,7 @@ def test_http_queue_presets_and_extended_probe(tmp_path: Path, monkeypatch: pyte
 
         # Factory preset deletion must be rejected
         st_bad, _ = _http_json(
-            f"{base}/api/presets/delete", "POST", {"id": "factory_iav1_1080p_anime"}
+            f"{base}/api/presets/delete", "POST", {"id": "factory_iav1_general"}
         )
         assert st_bad == 400
 
@@ -623,3 +623,213 @@ def test_http_queue_presets_and_extended_probe(tmp_path: Path, monkeypatch: pyte
         server.shutdown()
         server.server_close()
         thread.join(timeout=3)
+
+
+def test_unbuffered_cr_progress_parsing_and_eta() -> None:
+    import io
+
+    from src.encoder.options import EncodeOptions
+    from src.encoder.svt_av1 import (
+        build_progress_payload,
+        estimate_total_frames,
+        iter_unbuffered_lines,
+        parse_ffmpeg_progress_line,
+        parse_svt_progress_line,
+    )
+
+    # Simulate Windows SVT-AV1 CR-only progress output + FFmpeg status
+    raw_stream = io.BytesIO(
+        b"Svt[info]: Starting\rEncoding:    120\rEncoding:   240 / 480\rframe=  300 fps= 25.0\nDone\r\n"
+    )
+    lines = list(iter_unbuffered_lines(raw_stream, chunk_size=16))
+    assert "Encoding:    120" in lines
+    assert "Encoding:   240 / 480" in lines
+    assert "frame=  300 fps= 25.0" in lines
+
+    p1 = parse_svt_progress_line("Encoding:    120")
+    assert p1 == {"current_frame": 120, "total_frames": None}
+
+    p2 = parse_svt_progress_line("Encoding:   240 / 480")
+    assert p2 == {"current_frame": 240, "total_frames": 480}
+
+    pf = parse_ffmpeg_progress_line("frame=  300 fps= 25.0 q=24.0")
+    assert pf is not None
+    assert pf["current_frame"] == 300
+    assert pf["fps"] == 25.0
+
+    # Total frames respecting trim duration and output FPS
+    stream_info = VideoStreamInfo(
+        path="clip.mkv",
+        codec_name="hevc",
+        width=3840,
+        height=2160,
+        fps_num=24,
+        fps_den=1,
+        duration_sec=120.0,
+        nb_frames=2880,
+        color=ColorInfo(),
+    )
+    assert estimate_total_frames(stream_info, duration_override_sec=15.0) == 360
+    assert estimate_total_frames(stream_info, encode_options=EncodeOptions(fps_mode="60"), duration_override_sec=10.0) == 600
+
+    # Progress payload + ETA calculation
+    payload = build_progress_payload(
+        stage="Codificando IAV1",
+        current_frame=12450,
+        total_frames=29300,
+        elapsed_sec=339.0,
+        fps_override=24.8,
+    )
+    assert payload["stage"] == "Codificando IAV1"
+    assert payload["percent"] == 42.5
+    assert payload["current_frame"] == 12450
+    assert payload["total_frames"] == 29300
+    assert payload["fps"] == 24.8
+    assert payload["eta_sec"] is not None
+    assert 670.0 <= payload["eta_sec"] <= 685.0
+
+
+def test_desktop_launcher_mode_and_browser_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = studio_server.create_studio_server(
+        host="127.0.0.1",
+        port=0,
+        history_path=tmp_path / "bench.json",
+        queue_path=tmp_path / "queue.json",
+        presets_path=tmp_path / "presets.json",
+        frames_dir=tmp_path / "frames",
+    )
+    try:
+        # 1. Native --desktop mode with mocked pywebview
+        created_kwargs: Dict[str, Any] = {}
+        started = {"called": False}
+
+        class _FakeEvents:
+            def __init__(self) -> None:
+                self.closed = []
+
+        class _FakeWindow:
+            def __init__(self) -> None:
+                self.events = _FakeEvents()
+
+        class _FakeWebview:
+            def create_window(self, title: str, url: str, **kwargs: Any) -> _FakeWindow:
+                created_kwargs["title"] = title
+                created_kwargs["url"] = url
+                created_kwargs.update(kwargs)
+                return _FakeWindow()
+
+            def start(self) -> None:
+                started["called"] = True
+
+        mode = studio_server.launch_studio_window(
+            "http://127.0.0.1:9999",
+            server,
+            use_browser=False,
+            webview_module=_FakeWebview(),
+        )
+        assert mode == "desktop"
+        assert started["called"] is True
+        assert created_kwargs["title"] == "IAV1 Studio Pro"
+        assert created_kwargs["width"] == 1380
+        assert created_kwargs["height"] == 860
+        assert created_kwargs["min_size"] == (1060, 700)
+        assert created_kwargs["background_color"] == "#000000"
+        assert isinstance(created_kwargs["js_api"], studio_server.StudioDesktopApi)
+
+        # 2. Manual --browser fallback
+        browser_launched = {"cmd": None}
+
+        class _FakeProc:
+            def wait(self) -> int:
+                return 0
+
+        monkeypatch.setattr(studio_server, "find_app_browser", lambda: Path("C:/fake/msedge.exe"))
+        monkeypatch.setattr(
+            studio_server.subprocess,
+            "Popen",
+            lambda cmd, **kw: browser_launched.update({"cmd": cmd}) or _FakeProc(),
+        )
+        mode_fb = studio_server.launch_studio_window(
+            "http://127.0.0.1:9999",
+            server,
+            use_browser=True,
+        )
+        assert mode_fb == "browser"
+        assert browser_launched["cmd"] is not None
+        assert "--app=http://127.0.0.1:9999" in browser_launched["cmd"]
+    finally:
+        server.server_close()
+
+
+def test_iav1_general_v02_compatibility_and_universal_presets(tmp_path: Path) -> None:
+    from src import models_registry
+
+    # 1. Compatible loading of IAV1 General v0.2 via models/iav1_perceptual_v02.onnx alias
+    onnx_file = tmp_path / "models" / "iav1_perceptual_v02.onnx"
+    onnx_file.parent.mkdir(parents=True, exist_ok=True)
+    onnx_file.write_bytes(b"ONNX-GENERAL-V02" * 64)
+
+    ckpt_file = tmp_path / "models" / "checkpoints" / "last_checkpoint.pt"
+    ckpt_file.parent.mkdir(parents=True, exist_ok=True)
+    ckpt_file.write_bytes(b"ckpt")
+
+    manifest_path = tmp_path / "models_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "repository": "YayanOG/IAV1",
+                "models": [
+                    {
+                        "id": "v0.2-general",
+                        "version": "v0.2",
+                        "codename": "General",
+                        "specialty": "general",
+                        "display_name": "IAV1 General v0.2",
+                        "filename": "iav1_perceptual_v02.onnx",
+                        "aliases": ["models/iav1_perceptual_v02.onnx", "iav1_perceptual_v02.onnx"],
+                        "github_release_tag": "v0.2",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    catalog = models_registry.list_models_catalog(
+        active_model_path=onnx_file,
+        releases_dir=tmp_path / "models" / "releases",
+        manifest_path=manifest_path,
+        checkpoint_path=ckpt_file,
+    )
+    assert catalog["active_model"]["display_name"] == "IAV1 General (Dev)"
+    assert ".onnx" not in catalog["active_model"]["display_name"].lower()
+    assert len(catalog["releases"]) == 1
+    assert catalog["releases"][0]["display_name"] == "IAV1 General v0.2"
+    assert catalog["releases"][0]["specialty"] == "general"
+    assert catalog["releases"][0]["local_exists"] is True
+
+    resolved = models_registry.resolve_model_path(
+        "IAV1 General v0.2",
+        active_model_path=onnx_file,
+        releases_dir=tmp_path / "models" / "releases",
+        manifest_path=manifest_path,
+    )
+    assert resolved == onnx_file.resolve()
+
+    # 2. Universal factory presets without forced scaling or platform names
+    names = [p["name"] for p in studio_server.FACTORY_PRESETS]
+    assert names == [
+        "IAV1 General",
+        "IAV1 Máxima Fidelidad",
+        "IAV1 Rápido",
+        "IAV1 Prueba 15s",
+    ]
+    forbidden = ("web", "youtube", "1080p", "4k", "anime", "streaming")
+    for p in studio_server.FACTORY_PRESETS:
+        low = p["name"].lower()
+        assert not any(bad in low for bad in forbidden), f"Unexpected preset name: {p['name']}"
+        opts = p["config"]["options"]
+        assert opts["resolution_limit"] == "none"
+        assert opts["fps_mode"] == "same"
+        assert opts["container"] == "mkv"

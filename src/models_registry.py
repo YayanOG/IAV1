@@ -262,6 +262,7 @@ def package_current_model(
     codename: str,
     notes: str = "",
     *,
+    specialty: str = "general",
     source_model_path: Path = DEFAULT_ACTIVE_MODEL_PATH,
     releases_dir: Path = DEFAULT_RELEASES_DIR,
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
@@ -303,10 +304,12 @@ def package_current_model(
                     metrics[k] = int(metrics_override[k])
 
     created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    clean_specialty = str(specialty or "general").strip().lower() or "general"
     entry: Dict[str, Any] = {
         "id": model_id,
         "version": norm_version,
         "codename": clean_codename,
+        "specialty": clean_specialty,
         "display_name": display_name,
         "filename": filename,
         "sha256": sha256,
@@ -346,25 +349,99 @@ def package_current_model(
     }
 
 
+def _resolve_manifest_entry_file(
+    raw: Dict[str, Any],
+    *,
+    releases_dir: Path,
+    active_model_path: Path,
+) -> Tuple[Optional[Path], bool]:
+    """Resolve the local ONNX file for a manifest entry via releases_dir, aliases, or active fallback."""
+    fname = str(raw.get("filename") or "").strip()
+    candidates: List[Path] = []
+    if fname:
+        candidates.append(releases_dir / fname)
+        if active_model_path.name == fname:
+            candidates.append(active_model_path)
+    for alias in raw.get("aliases") or []:
+        alias_str = str(alias or "").strip()
+        if not alias_str:
+            continue
+        p = Path(alias_str)
+        if not p.is_absolute():
+            candidates.append(PROJECT_ROOT / p)
+            candidates.append(active_model_path.parent / p.name)
+        else:
+            candidates.append(p)
+    for cand in candidates:
+        if cand.is_file():
+            return cand, True
+    return (candidates[0] if candidates else None), False
+
+
+def resolve_model_path(
+    model_ref: Optional[str | Path],
+    *,
+    active_model_path: Path = DEFAULT_ACTIVE_MODEL_PATH,
+    releases_dir: Path = DEFAULT_RELEASES_DIR,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+) -> Path:
+    """Resolve a model reference (id, display_name, alias, or path) to a local .onnx file."""
+    if not model_ref:
+        return Path(active_model_path)
+    raw_ref = str(model_ref).strip()
+    direct = Path(raw_ref)
+    if direct.is_file():
+        return direct.resolve()
+
+    manifest = load_manifest(manifest_path)
+    norm_ref = raw_ref.lower()
+    for entry in manifest.get("models", []):
+        if not isinstance(entry, dict):
+            continue
+        keys = {
+            str(entry.get("id") or "").lower(),
+            str(entry.get("display_name") or "").lower(),
+            str(entry.get("filename") or "").lower(),
+        }
+        keys.update(str(a or "").lower() for a in (entry.get("aliases") or []))
+        if norm_ref in keys:
+            found, exists = _resolve_manifest_entry_file(
+                entry,
+                releases_dir=Path(releases_dir),
+                active_model_path=Path(active_model_path),
+            )
+            if exists and found is not None:
+                return found.resolve()
+
+    if Path(active_model_path).is_file():
+        return Path(active_model_path).resolve()
+    return direct
+
+
 def list_models_catalog(
     *,
     active_model_path: Path = DEFAULT_ACTIVE_MODEL_PATH,
     releases_dir: Path = DEFAULT_RELEASES_DIR,
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    checkpoint_path: Optional[Path] = DEFAULT_CHECKPOINT_PATH,
     repo: str = GITHUB_REPO,
 ) -> Dict[str, Any]:
-    """Return the active training model plus all catalogued/local release models."""
+    """Return the active model plus all catalogued/local release models with clean display names."""
     active_path = Path(active_model_path)
     active_exists = active_path.is_file()
     active_stat = active_path.stat() if active_exists else None
+    has_dev_checkpoint = bool(checkpoint_path is not None and Path(checkpoint_path).is_file())
+    active_label = "IAV1 General (Dev)" if has_dev_checkpoint else "IAV1 General v0.2"
 
     active_entry: Dict[str, Any] = {
         "id": "latest",
         "is_latest": True,
-        "version": "latest",
-        "codename": "En entrenamiento",
-        "display_name": f"Latest (En entrenamiento) — {active_path.name}",
-        "short_label": "Latest (En entrenamiento)",
+        "is_dev": has_dev_checkpoint,
+        "version": "dev" if has_dev_checkpoint else "v0.2",
+        "codename": "General",
+        "specialty": "general",
+        "display_name": active_label,
+        "short_label": active_label,
         "filename": active_path.name,
         "local_path": str(active_path.resolve()),
         "local_exists": active_exists,
@@ -392,13 +469,17 @@ def list_models_catalog(
             continue
         fname = str(raw.get("filename") or "")
         seen_filenames.add(fname)
-        local_file = rel_dir / fname if fname else None
-        local_exists = bool(local_file and local_file.is_file())
+        local_file, local_exists = _resolve_manifest_entry_file(
+            raw,
+            releases_dir=rel_dir,
+            active_model_path=active_path,
+        )
         size_bytes = int(raw.get("size_bytes") or (local_file.stat().st_size if local_exists and local_file else 0))
         gh_cmd = build_gh_release_command(raw, local_file_path=local_file if local_exists else None, repo=repo)
         releases.append(
             {
                 **raw,
+                "specialty": str(raw.get("specialty") or "general"),
                 "is_latest": False,
                 "local_path": str(local_file.resolve()) if local_file else "",
                 "local_exists": local_exists,
@@ -416,6 +497,7 @@ def list_models_catalog(
             if onnx_file.name in seen_filenames:
                 continue
             stat = onnx_file.stat()
+            pretty_name = onnx_file.stem.replace("_", " ").replace("-", " ").title()
             releases.append(
                 {
                     "id": f"local-{onnx_file.stem}",
@@ -423,7 +505,8 @@ def list_models_catalog(
                     "untracked": True,
                     "version": "local",
                     "codename": onnx_file.stem,
-                    "display_name": f"Local — {onnx_file.name}",
+                    "specialty": "general",
+                    "display_name": f"IAV1 {pretty_name}",
                     "filename": onnx_file.name,
                     "sha256": None,
                     "size_bytes": stat.st_size,
@@ -432,7 +515,7 @@ def list_models_catalog(
                         "%Y-%m-%dT%H:%M:%SZ"
                     ),
                     "metrics": {},
-                    "notes": "Archivo .onnx local encontrado en models/releases/ (no registrado en models_manifest.json).",
+                    "notes": "Modelo local encontrado en models/releases/ (no registrado en models_manifest.json).",
                     "github_release_tag": "",
                     "download_url": "",
                     "local_path": str(onnx_file.resolve()),
@@ -460,23 +543,23 @@ def resolve_model_label(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
 ) -> str:
     """Resolve a human-readable model label for benchmark history records."""
-    if not model_path:
-        return f"Latest ({Path(active_model_path).name})"
-    target = Path(model_path)
-    try:
-        if target.resolve() == Path(active_model_path).resolve():
-            return f"Latest ({Path(active_model_path).name})"
-    except OSError:
-        pass
+    target = Path(model_path) if model_path else Path(active_model_path)
 
     manifest = load_manifest(manifest_path)
     for entry in manifest.get("models", []):
         if not isinstance(entry, dict):
             continue
         fname = str(entry.get("filename") or "")
-        if fname and target.name == fname:
-            return str(entry.get("display_name") or fname)
-    return target.name
+        aliases = [Path(str(a)).name for a in (entry.get("aliases") or []) if a]
+        if (fname and target.name == fname) or (target.name in aliases):
+            return str(entry.get("display_name") or "IAV1 General v0.2")
+
+    try:
+        if target.resolve() == Path(active_model_path).resolve():
+            return "IAV1 General v0.2"
+    except OSError:
+        pass
+    return target.stem.replace("_", " ").title()
 
 
 def check_gh_cli_status() -> Tuple[bool, str]:

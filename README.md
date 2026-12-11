@@ -25,7 +25,7 @@
 
 **IAV1** is a **100% AV1-compliant** perceptual encoding system built by **`YayanOG`**. Unlike generative neural codecs that synthesize or hallucinate pixels from latent space, **IAV1 never invents or alters pixels**:
 
-- **AI as a Perceptual Director:** `IAV1-PerceptualNet` (ONNX, GPU/CPU) inspects each 10-bit frame and predicts a `64×64` superblock `Delta-QP` ROI map (`--roi-map-file`) to protect faces, text, fine grain, and dark gradients while trimming wasted bits in flat or high-motion regions.
+- **AI as a Perceptual Director (`IAV1 General v0.2`):** The base perceptual model (`IAV1 General v0.2`, ONNX GPU/CPU) inspects each 10-bit frame and predicts a `64×64` superblock `Delta-QP` ROI map (`--roi-map-file`) to protect faces, text, fine grain, and dark gradients while trimming wasted bits in flat or high-motion regions. Its manifest architecture (`specialty`) is designed to support future specialized models (such as anime, gameplay, or film) as they are trained.
 - **Universal AV1 Compatibility:** Powered by **SVT-AV1-PSYEX** (`SvtAv1EncApp`), output bitstreams play natively on any standard AV1 decoder (`dav1d`, browsers, Intel/AMD/NVIDIA/Apple hardware).
 - **Strict 10-bit Pipeline & HDR:** Internal `yuv420p10le` processing even for 8-bit SDR sources, with native **HDR10 (PQ)**, **HLG**, **HDR10+**, and **Dolby Vision Profile 10.1** RPU metadata preservation.
 
@@ -33,7 +33,7 @@
 
 ## Key Features
 
-- **IAV1 Studio (HandBrake-Style Web UI):** Presets, batch queue, dimensions/crop/scale, filters, audio/subtitle/chapter track controls, and hardware decode (`NVDEC`) selector.
+- **IAV1 Studio Pro (Native Desktop App + True AMOLED Theme):** Standalone Windows desktop window powered by `pywebview` (`IAV1_Studio.bat`, no external browser required), pure `#000000` AMOLED dark interface, live progress bar (`%`, frames, FPS, elapsed, ETA), clean universal presets (original resolution/FPS/HDR/passthru), batch queue, filters, and audio/subtitle/chapter controls.
 - **IAV1 Trainer Studio:** Built-in neural training suite with an **AV1 Oracle** supervisor, multi-term perceptual loss (anti-banding, anti-ringing, bitrate control), **Early Stopping**, and one-click ONNX release packaging.
 - **Visual & Metrics A/B Comparator:** Side-by-side frame inspection and automated **SVT-AV1 vs IAV1** benchmarking with **VMAF NEG**, **SSIMULACRA2**, **PSNR**, **SSIM**, and PCHIP **BD-Rate**.
 - **Overlapped NVDEC + GPU/CPU Pipeline:** Hardware-accelerated FFmpeg decoding (`-hwaccel cuda` with silent CPU fallback for `.y4m`/ProRes) feeding a bounded producer-consumer queue (`maxsize=4`) so GPU inference and CPU SVT-AV1 compression run in parallel without stalls.
@@ -87,10 +87,11 @@ iav1 encode sample_1080p.mkv -o output_live.mkv --mode live --bitrate 6000 --hwa
 iav1 benchmark sample_1080p.mkv --crfs 24,30,36,42 --preset 8
 ```
 
-### 3. Launch IAV1 Studio
+### 3. Launch IAV1 Studio Pro (Native Desktop App)
 
 ```powershell
-python -m src.studio_app
+# Double-click IAV1_Studio.bat or run:
+python scripts/studio_server.py --desktop
 ```
 
 ---

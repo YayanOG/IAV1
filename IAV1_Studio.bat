@@ -12,5 +12,5 @@ if not exist "%PYTHONW%" (
     exit /b 1
 )
 
-start "IAV1 Studio" /D "%~dp0" "%PYTHONW%" "%~dp0scripts\studio_server.py" --launch-app %*
+start "" /D "%~dp0" "%PYTHONW%" "%~dp0scripts\studio_server.py" --desktop %*
 endlocal

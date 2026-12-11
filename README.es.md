@@ -25,7 +25,7 @@
 
 **IAV1** es un sistema de codificación de video **100 % compatible con el estándar AV1** desarrollado por **`YayanOG`**. A diferencia de los códecs neuronales generativos que sintetizan píxeles desde un espacio latente, **IAV1 nunca inventa ni reemplaza píxeles**:
 
-- **La IA como director perceptual:** `IAV1-PerceptualNet` (ONNX en GPU/CPU) analiza cada fotograma a 10 bits y calcula un mapa `Delta-QP` por superbloques de `64×64` (`--roi-map-file`) para proteger rostros, texto, grano fino y degradados oscuros, reduciendo bits desperdiciados en zonas planas o de alto movimiento.
+- **La IA como director perceptual (`IAV1 General v0.2`):** El modelo perceptual base (`IAV1 General v0.2`, ONNX en GPU/CPU) analiza cada fotograma a 10 bits y calcula un mapa `Delta-QP` por superbloques de `64×64` (`--roi-map-file`) para proteger rostros, texto, grano fino y degradados oscuros, reduciendo bits desperdiciados en zonas planas o de alto movimiento. Su arquitectura de manifiesto (`specialty`) está preparada para añadir futuros modelos especializados (como anime, gameplay o cine) a medida que se entrenen.
 - **Compatibilidad universal AV1:** Impulsado por **SVT-AV1-PSYEX** (`SvtAv1EncApp`), la salida se reproduce en cualquier decodificador AV1 estándar (`dav1d`, navegadores modernos y hardware Intel/AMD/NVIDIA/Apple).
 - **Pipeline estricto de 10 bits y HDR:** Procesamiento interno `yuv420p10le` incluso para fuentes SDR de 8 bits, con soporte nativo para **HDR10 (PQ)**, **HLG**, **HDR10+** y **Dolby Vision Perfil 10.1** (RPU).
 
@@ -33,7 +33,7 @@
 
 ## Características Principales
 
-- **IAV1 Studio (Interfaz Web estilo HandBrake):** Presets, cola de trabajos, recorte/escalado, filtros, gestión de audio/subtítulos/capítulos y selector de decodificación hardware (`NVDEC`).
+- **IAV1 Studio Pro (App Nativa de Escritorio + Tema AMOLED Real):** Ventana nativa independiente en Windows impulsada por `pywebview` (`IAV1_Studio.bat`, sin navegador externo), interfaz oscura AMOLED pura (`#000000`), progreso real en vivo (`%`, frames, FPS y ETA), preajustes universales limpios (resolución/FPS/HDR originales y passthru), cola de trabajos, filtros y pistas de audio/subtítulos/capítulos.
 - **IAV1 Trainer Studio:** Entorno integrado de entrenamiento neuronal con **Oráculo AV1**, pérdida perceptual multi-término (anti-banding, anti-ringing, control de bitrate), **Early Stopping** y empaquetado de modelos ONNX.
 - **Comparador A/B Visual y de Métricas:** Inspección fotograma a fotograma y benchmarks automáticos **SVT-AV1 vs IAV1** con **VMAF NEG**, **SSIMULACRA2**, **PSNR**, **SSIM** y **BD-Rate** PCHIP.
 - **Pipeline Solapado NVDEC + GPU/CPU:** Decodificación FFmpeg por hardware (`-hwaccel cuda` con fallback silencioso a CPU para `.y4m`/ProRes) conectada a una cola productor-consumidor acotada (`maxsize=4`) para ejecutar GPU y CPU en paralelo sin pausas.
@@ -87,10 +87,11 @@ iav1 encode sample_1080p.mkv -o salida_live.mkv --mode live --bitrate 6000 --hwa
 iav1 benchmark sample_1080p.mkv --crfs 24,30,36,42 --preset 8
 ```
 
-### 3. Abrir IAV1 Studio
+### 3. Abrir IAV1 Studio Pro (App Nativa)
 
 ```powershell
-python -m src.studio_app
+# Doble clic en IAV1_Studio.bat o ejecutar:
+python scripts/studio_server.py --desktop
 ```
 
 ---
