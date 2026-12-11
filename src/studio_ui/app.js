@@ -20,6 +20,8 @@
     subtitleTracks: null, // null = passthru all; array = explicit tracks
     chapters: [],
     pollTimer: null,
+    pollInFlight: false,
+    lastLogCount: -1,
     lastJobStatus: "idle",
     zoom: 1,
     wipePct: 50,
@@ -1213,6 +1215,7 @@
 
   function startPolling() {
     if (state.pollTimer) return;
+    state.lastLogCount = -1;
     pollJobStatus();
     state.pollTimer = setInterval(pollJobStatus, 500);
   }
@@ -1222,6 +1225,7 @@
       clearInterval(state.pollTimer);
       state.pollTimer = null;
     }
+    state.pollInFlight = false;
   }
 
   function formatInt(val) {
@@ -1251,8 +1255,11 @@
   }
 
   async function pollJobStatus() {
+    if (state.pollInFlight) return;
+    state.pollInFlight = true;
     try {
-      const st = await api("/api/status");
+      const qs = state.lastLogCount >= 0 ? `?since_log=${state.lastLogCount}` : "";
+      const st = await api(`/api/status${qs}`);
       const running = st.status === "running";
 
       $("btn-stop-job").disabled = !running;
@@ -1278,10 +1285,13 @@
         $("job-elapsed-text").textContent = "";
       }
 
-      if (st.logs && st.logs.length) {
+      if (Array.isArray(st.logs) && st.logs.length) {
         const logEl = $("job-log-output");
         logEl.textContent = st.logs.join("\n");
         logEl.scrollTop = logEl.scrollHeight;
+      }
+      if (typeof st.log_count === "number") {
+        state.lastLogCount = st.log_count;
       }
 
       if (Array.isArray(st.recent_videos) && st.recent_videos.length !== state.recentVideos.length) {
@@ -1315,6 +1325,8 @@
       state.lastJobStatus = st.status;
     } catch {
       stopPolling();
+    } finally {
+      state.pollInFlight = false;
     }
   }
 

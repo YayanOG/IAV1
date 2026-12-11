@@ -6,6 +6,8 @@ Author: YayanOG
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import gc
 import json
 import mimetypes
 import os
@@ -75,6 +77,7 @@ SUPPORTED_VIDEO_EXTS = {
     ".hevc",
 }
 
+_NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 _TK_LOCK = threading.Lock()
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _TEXT_SUB_CODECS = {
@@ -401,6 +404,7 @@ def _probe_streams_and_chapters(video_path: Path, ffprobe_bin: Path) -> Dict[str
             errors="replace",
             timeout=20,
             check=False,
+            creationflags=_NO_WINDOW_FLAGS,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
             return {"audio_tracks": [], "subtitle_tracks": [], "chapters": []}
@@ -450,6 +454,7 @@ def detect_auto_crop(
         errors="replace",
         timeout=20,
         check=False,
+        creationflags=_NO_WINDOW_FLAGS,
     )
     matches = re.findall(r"crop=(\d+):(\d+):(\d+):(\d+)", proc.stderr or "")
     if not matches:
@@ -1165,8 +1170,8 @@ def extract_preview_frames(
             step = (end - start) / float(n_frames - 1)
             timestamps = [round(start + i * step, 3) for i in range(n_frames)]
 
-    extracted: List[Dict[str, Any]] = []
-    for idx, ts in enumerate(timestamps, start=1):
+    def _extract_one(idx_ts: Tuple[int, float]) -> Optional[Dict[str, Any]]:
+        idx, ts = idx_ts
         fname = f"frame_{idx:02d}.jpg"
         dst = out_dir / fname
         cmd = [
@@ -1186,16 +1191,34 @@ def extract_preview_frames(
             "3",
             str(dst),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=20)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=20,
+            creationflags=_NO_WINDOW_FLAGS,
+        )
         if res.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
-            extracted.append(
-                {
-                    "index": len(extracted) + 1,
-                    "timestamp_sec": ts,
-                    "timestamp_formatted": format_duration(ts),
-                    "url": f"/api/preview-frame/{session}/{fname}",
-                }
-            )
+            return {
+                "timestamp_sec": ts,
+                "timestamp_formatted": format_duration(ts),
+                "url": f"/api/preview-frame/{session}/{fname}",
+            }
+        return None
+
+    workers = max(1, min(4, len(timestamps)))
+    if workers == 1:
+        raw_results = [_extract_one((1, timestamps[0]))]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            raw_results = list(pool.map(_extract_one, enumerate(timestamps, start=1)))
+
+    extracted: List[Dict[str, Any]] = []
+    for item in raw_results:
+        if item is not None:
+            item["index"] = len(extracted) + 1
+            extracted.append(item)
 
     if not extracted:
         shutil.rmtree(out_dir, ignore_errors=True)
@@ -1323,7 +1346,8 @@ def extract_comparison_frames(
     out_a = frames_dir / f"frame_a_{token}.png"
     out_b = frames_dir / f"frame_b_{token}.png"
 
-    for label, src, dst in (("A", path_a, out_a), ("B", path_b, out_b)):
+    def _extract_pair_one(args: Tuple[str, Path, Path]) -> None:
+        label, src, dst = args
         cmd = [
             str(ffmpeg_exe),
             "-y",
@@ -1339,11 +1363,20 @@ def extract_comparison_frames(
             "png",
             str(dst),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            creationflags=_NO_WINDOW_FLAGS,
+        )
         if res.returncode != 0 or not dst.is_file():
             raise RuntimeError(
                 f"No se pudo extraer fotograma del Video {label} en {timestamp_sec:.2f}s: {res.stderr.strip()}"
             )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(_extract_pair_one, (("A", path_a, out_a), ("B", path_b, out_b))))
 
     return {
         "timestamp_sec": round(timestamp_sec, 3),
@@ -1620,6 +1653,8 @@ class StudioJobManager:
         self._active_proc: Optional[subprocess.Popen[str]] = None
         self._cancel_requested = False
         self._recent_videos: List[Dict[str, str]] = []
+        self._log_seq: int = 0
+        self._logged_accelerator: Optional[str] = None
         self._state: Dict[str, Any] = {
             "status": "idle",
             "job_id": None,
@@ -1636,6 +1671,8 @@ class StudioJobManager:
             "started_at": None,
             "command": [],
             "logs": [],
+            "log_count": 0,
+            "accelerator": None,
             "result": None,
             "error": None,
         }
@@ -1646,10 +1683,14 @@ class StudioJobManager:
             self._recent_videos.insert(0, {"label": label, "path": path})
             self._recent_videos = self._recent_videos[:20]
 
-    def get_status(self) -> Dict[str, Any]:
+    def get_status(self, since_log: Optional[int] = None) -> Dict[str, Any]:
         with self._lock:
             snap = dict(self._state)
-            snap["logs"] = list(self._state["logs"])
+            snap["log_count"] = self._log_seq
+            if since_log is not None and since_log == self._log_seq:
+                snap["logs"] = None
+            else:
+                snap["logs"] = list(self._state["logs"])
             snap["recent_videos"] = list(self._recent_videos)
             if snap["status"] == "running" and snap["started_at"]:
                 snap["elapsed_sec"] = round(time.time() - snap["started_at"], 1)
@@ -1663,6 +1704,8 @@ class StudioJobManager:
             self._state["logs"].append(clean)
             if len(self._state["logs"]) > 400:
                 self._state["logs"] = self._state["logs"][-400:]
+            self._log_seq += 1
+            self._state["log_count"] = self._log_seq
 
     def start_encode(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -1675,6 +1718,8 @@ class StudioJobManager:
         job_id = uuid.uuid4().hex[:8]
         with self._lock:
             self._cancel_requested = False
+            self._logged_accelerator = None
+            self._log_seq += 1
             self._state = {
                 "status": "running",
                 "job_id": job_id,
@@ -1691,6 +1736,8 @@ class StudioJobManager:
                 "started_at": time.time(),
                 "command": [],
                 "logs": [],
+                "log_count": self._log_seq,
+                "accelerator": None,
                 "result": None,
                 "error": None,
             }
@@ -1918,6 +1965,9 @@ class StudioJobManager:
         fps = float(prog.get("fps", 0.0) or 0.0)
         eta = prog.get("eta_sec")
         stage = str(prog.get("stage") or self._state.get("stage") or "Codificando IAV1")
+        accel = prog.get("accelerator")
+        hwaccel = prog.get("hwaccel")
+        accel_msg: Optional[str] = None
         with self._lock:
             self._state["stage"] = stage
             self._state["progress"] = round(pct, 1)
@@ -1927,6 +1977,14 @@ class StudioJobManager:
             self._state["fps"] = round(fps, 1)
             self._state["eta_sec"] = round(float(eta), 1) if eta is not None else None
             self._state["indeterminate"] = False
+            if accel:
+                self._state["accelerator"] = str(accel)
+                if self._logged_accelerator != str(accel):
+                    self._logged_accelerator = str(accel)
+                    hw_tag = f" | Decodificador: {str(hwaccel).upper()}" if hwaccel else ""
+                    accel_msg = f"[Studio] Acelerador IA activo: {accel}{hw_tag}"
+        if accel_msg:
+            self._append_log(accel_msg)
 
     def _run_subprocess(self, cmd: List[str]) -> int:
         with self._lock:
@@ -2028,6 +2086,9 @@ class StudioJobManager:
                     indeterminate=False,
                     error=str(exc),
                 )
+        finally:
+            cleanup_directory(self.clips_dir, keep_latest=0)
+            gc.collect()
 
     def _run_benchmark_worker(self, job_id: str, payload: Dict[str, Any]) -> None:
         trimmed_file: Optional[Path] = None
@@ -2328,7 +2389,15 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path in {"/api/job/status", "/api/status"}:
-            self._send_json(self.server.job_manager.get_status())
+            qs = urllib.parse.parse_qs(parsed.query)
+            since_raw = qs.get("since_log", [None])[0]
+            since_log: Optional[int] = None
+            if since_raw is not None:
+                try:
+                    since_log = int(since_raw)
+                except ValueError:
+                    since_log = None
+            self._send_json(self.server.job_manager.get_status(since_log=since_log))
             return
 
         if path == "/api/benchmarks/history":
@@ -2623,7 +2692,13 @@ def launch_studio_window(
                 except Exception:
                     pass
 
-            wv.start()
+            if sys.platform == "win32":
+                try:
+                    wv.start(gui="edgechromium")
+                except TypeError:
+                    wv.start()
+            else:
+                wv.start()
             return "desktop"
 
     # Manual --browser fallback (or when pywebview is unavailable)
