@@ -11,6 +11,9 @@ import numpy as np
 from src.gpu_analyzer.base import FrameAnalysis
 
 AV1_MAX_SEGMENTS: int = 8
+# Precomputed string lookup table for all valid AV1 Delta-QP offsets [-255, +255]
+_INT_STR_LUT: Tuple[str, ...] = tuple(str(v) for v in range(-255, 256))
+_ROI_WRITE_BATCH_LINES: int = 64
 
 
 def expected_roi_grid_shape(width: int, height: int, block_size: int = 64) -> Tuple[int, int]:
@@ -77,7 +80,8 @@ def format_roi_line(
         arr = padded
 
     quantized = quantize_to_av1_segments(arr, max_segments=max_segments).ravel()
-    offsets_str = " ".join(str(int(v)) for v in quantized)
+    lut_indices = (quantized + 255).tolist()
+    offsets_str = " ".join(map(_INT_STR_LUT.__getitem__, lut_indices))
     return f"{int(frame_index)} {offsets_str}"
 
 
@@ -90,19 +94,29 @@ def write_roi_map_file(
 ) -> int:
     """Write frame-by-frame Delta-QP ROI map file for ``SvtAv1EncApp --roi-map-file``.
 
+    Uses a precomputed integer-to-string lookup table and large buffered block writes
+    for minimal serialization overhead.
+
     Returns:
         Number of frames written.
     """
     exp_shape = expected_roi_grid_shape(width, height, block_size=block_size)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     count = 0
-    with output_path.open("w", encoding="utf-8", newline="\n") as fh:
+    chunk_lines = []
+    with output_path.open("w", encoding="utf-8", newline="\n", buffering=1024 * 1024) as fh:
         for analysis in analyses:
-            line = format_roi_line(
-                frame_index=analysis.frame_index,
-                delta_qp_map=analysis.delta_qp_map,
-                expected_shape=exp_shape,
+            chunk_lines.append(
+                format_roi_line(
+                    frame_index=analysis.frame_index,
+                    delta_qp_map=analysis.delta_qp_map,
+                    expected_shape=exp_shape,
+                )
             )
-            fh.write(line + "\n")
             count += 1
+            if len(chunk_lines) >= _ROI_WRITE_BATCH_LINES:
+                fh.write("\n".join(chunk_lines) + "\n")
+                chunk_lines.clear()
+        if chunk_lines:
+            fh.write("\n".join(chunk_lines) + "\n")
     return count

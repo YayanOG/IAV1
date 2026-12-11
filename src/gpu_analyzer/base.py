@@ -10,7 +10,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -73,6 +73,14 @@ class BasePerceptualAnalyzer(ABC):
         Returns:
             ``FrameAnalysis`` with scene classification and per-block Delta-QP offsets.
         """
+
+    def analyze_frames_batch(
+        self,
+        frames: Sequence[Any],
+        color_info: ColorInfo,
+    ) -> List[FrameAnalysis]:
+        """Analyze a batch of frames; subclasses may override for GPU/ONNX batching."""
+        return [self.analyze_frame(frame, color_info) for frame in frames]
 
     def reset(self) -> None:
         """Reset temporal state (previous frame buffer, frame counter) between clips."""

@@ -64,7 +64,9 @@ class EncodeResult:
 
 NVDEC_COMPATIBLE_CODECS = frozenset({"h264", "hevc", "h265", "av1", "vp9"})
 NVDEC_INCOMPATIBLE_EXTENSIONS = frozenset({".y4m", ".yuv", ".y4m2"})
-OVERLAPPED_QUEUE_MAXSIZE = 4
+OVERLAPPED_QUEUE_MAXSIZE = 16
+Y4M_QUEUE_MAXSIZE = 8
+ANALYSIS_BATCH_SIZE = 12
 _PIPELINE_SENTINEL = object()
 
 
@@ -245,8 +247,13 @@ def _read_exact(stream: Any, size: int) -> bytes:
     """Read exactly ``size`` bytes from a binary stream (or fewer at EOF)."""
     if stream is None or size <= 0:
         return b""
-    chunks: List[bytes] = []
-    remaining = size
+    first = stream.read(size)
+    if not first:
+        return b""
+    if len(first) == size:
+        return first
+    chunks: List[bytes] = [first]
+    remaining = size - len(first)
     while remaining > 0:
         chunk = stream.read(remaining)
         if not chunk:
@@ -336,24 +343,32 @@ def _run_perceptual_analysis_pass(
     last_emit = 0.0
     est_total = max(1, int(total_frames_hint))
 
+    accel_label = getattr(analyzer, "accelerator_label", None) or getattr(analyzer, "backend_name", "unknown")
+
     if progress_callback is not None:
         try:
-            progress_callback(
-                build_progress_payload(
-                    stage="Decodificando + IA",
-                    current_frame=0,
-                    total_frames=est_total,
-                    elapsed_sec=time.perf_counter() - t_ref,
-                    stage_elapsed_sec=0.0,
-                )
+            init_payload = build_progress_payload(
+                stage="Decodificando + IA",
+                current_frame=0,
+                total_frames=est_total,
+                elapsed_sec=time.perf_counter() - t_ref,
+                stage_elapsed_sec=0.0,
             )
+            init_payload["accelerator"] = str(accel_label)
+            init_payload["hwaccel"] = str(actual_hwaccel)
+            progress_callback(init_payload)
         except Exception:
             pass
 
-    def _consume_luma(raw: bytes, _cancel: threading.Event) -> None:
+    batch_lumas: List[np.ndarray] = []
+
+    def _flush_batch() -> None:
         nonlocal last_emit
-        luma = np.frombuffer(raw, dtype=dtype).reshape((height, width))
-        analyses.append(analyzer.analyze_frame(luma, effective_color))
+        if not batch_lumas:
+            return
+        batch_res = analyzer.analyze_frames_batch(batch_lumas, effective_color)
+        analyses.extend(batch_res)
+        batch_lumas.clear()
         if progress_callback is not None:
             now = time.perf_counter()
             if (now - last_emit) >= 0.5:
@@ -371,6 +386,12 @@ def _run_perceptual_analysis_pass(
                 except Exception:
                     pass
 
+    def _consume_luma(raw: bytes, _cancel: threading.Event) -> None:
+        luma = np.frombuffer(raw, dtype=dtype).reshape((height, width))
+        batch_lumas.append(luma)
+        if len(batch_lumas) >= ANALYSIS_BATCH_SIZE:
+            _flush_batch()
+
     stderr_text = ""
     try:
         run_overlapped_pipeline(
@@ -379,6 +400,8 @@ def _run_perceptual_analysis_pass(
             queue_maxsize=OVERLAPPED_QUEUE_MAXSIZE,
             cancel_event=cancel_event,
         )
+        if batch_lumas and (cancel_event is None or not cancel_event.is_set()):
+            _flush_batch()
     finally:
         if proc.stdout:
             try:
@@ -699,7 +722,7 @@ def encode_video(
 
         # Overlapped Producer (FFmpeg NVDEC -> bounded queue) -> Consumer (CPU SVT-AV1 stdin)
         use_nvdec_encode = should_use_nvdec(effective_hwaccel, stream_info.codec_name, in_path)
-        y4m_chunk_size = max(65536, eff_w * eff_h * (3 if pixel_plan.target_bit_depth > 8 else 2))
+        y4m_chunk_size = max(1024 * 1024, eff_w * eff_h * (3 if pixel_plan.target_bit_depth > 8 else 2))
         dec_proc, first_y4m_chunk, hwaccel_used = open_ffmpeg_decoder_with_fallback(
             base_cmd=y4m_cmd,
             first_read_fn=lambda s: s.read(y4m_chunk_size) if s is not None else b"",
@@ -809,7 +832,7 @@ def encode_video(
                 run_overlapped_pipeline(
                     producer_fn=_produce_y4m,
                     consumer_fn=_consume_y4m,
-                    queue_maxsize=OVERLAPPED_QUEUE_MAXSIZE,
+                    queue_maxsize=Y4M_QUEUE_MAXSIZE,
                     cancel_event=cancel_event,
                 )
             finally:

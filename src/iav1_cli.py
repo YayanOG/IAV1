@@ -106,6 +106,7 @@ def _cmd_encode(args: argparse.Namespace) -> int:
     print(f"Size / Bitrate   : {res.output_size_bytes / (1024 * 1024):.3f} MiB ({res.bitrate_kbps:.1f} kbps)")
     print(f"Frames / Speed   : {res.frames_encoded} frames in {res.elapsed_sec:.2f}s ({res.fps:.2f} fps)")
     print(f"Analyzer         : {res.analyzer_backend} (avg {res.avg_analysis_ms:.2f} ms/frame)")
+    print(f"Decoder HWAccel  : {res.hwaccel_used.upper()}")
     if res.scene_distribution:
         print(f"Scene Classes    : {res.scene_distribution}")
     for w in res.warnings:

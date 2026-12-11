@@ -193,31 +193,36 @@ def normalize_luma_torch(
 
 
 _LOG1P_10000: float = float(math.log1p(10000.0))
+_LUT_BITDEPTH_NUMPY: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
 _LUT_10BIT_NUMPY: Tuple[np.ndarray, np.ndarray] | None = None
-_LUT_10BIT_TORCH_CACHE: Dict[str, Tuple[Any, Any]] = {}
+_LUT_BITDEPTH_TORCH_CACHE: Dict[Tuple[str, int], Tuple[Any, Any]] = {}
 
 
-def _get_10bit_perceptual_luts_numpy() -> Tuple[np.ndarray, np.ndarray]:
-    """Precompute exact (6, 1024) LUTs for (perceptual_luma, nits_log) via ``normalize_luma_hdr_aware``.
+def _get_perceptual_luts_numpy(bit_depth: int = 10) -> Tuple[np.ndarray, np.ndarray]:
+    """Precompute exact (6, 2^B) LUTs for (perceptual_luma, nits_log) via ``normalize_luma_hdr_aware``.
 
+    Supports 8-bit (256), 10-bit (1024), and 12-bit (4096) integer luma codes.
     Row index = ``hdr_kind * 2 + is_full_range`` where ``hdr_kind`` in ``{0=SDR, 1=PQ, 2=HLG}``.
     Guarantees bit-exact parity with ``build_perceptual_input_channels`` (NumPy / ONNX inference).
     """
-    global _LUT_10BIT_NUMPY
-    if _LUT_10BIT_NUMPY is not None:
-        return _LUT_10BIT_NUMPY
+    bd = int(bit_depth)
+    cached = _LUT_BITDEPTH_NUMPY.get(bd)
+    if cached is not None:
+        return cached
 
-    codes = np.arange(1024, dtype=np.uint16)
-    lut_perc = np.empty((6, 1024), dtype=np.float32)
-    lut_nits_log = np.empty((6, 1024), dtype=np.float32)
+    n_codes = 1 << bd
+    pix_fmt = "yuv420p" if bd <= 8 else (f"yuv420p{bd}le")
+    codes = np.arange(n_codes, dtype=np.uint16 if bd > 8 else np.uint8)
+    lut_perc = np.empty((6, n_codes), dtype=np.float32)
+    lut_nits_log = np.empty((6, n_codes), dtype=np.float32)
 
     specs = [
-        (0, False, ColorInfo("bt709", "bt709", "bt709", "tv", 10, "yuv420p10le", HDRFormat.SDR)),
-        (0, True, ColorInfo("bt709", "bt709", "bt709", "pc", 10, "yuv420p10le", HDRFormat.SDR)),
-        (1, False, ColorInfo("bt2020", "smpte2084", "bt2020nc", "tv", 10, "yuv420p10le", HDRFormat.HDR10)),
-        (1, True, ColorInfo("bt2020", "smpte2084", "bt2020nc", "pc", 10, "yuv420p10le", HDRFormat.HDR10)),
-        (2, False, ColorInfo("bt2020", "arib-std-b67", "bt2020nc", "tv", 10, "yuv420p10le", HDRFormat.HLG)),
-        (2, True, ColorInfo("bt2020", "arib-std-b67", "bt2020nc", "pc", 10, "yuv420p10le", HDRFormat.HLG)),
+        (0, False, ColorInfo("bt709", "bt709", "bt709", "tv", bd, pix_fmt, HDRFormat.SDR)),
+        (0, True, ColorInfo("bt709", "bt709", "bt709", "pc", bd, pix_fmt, HDRFormat.SDR)),
+        (1, False, ColorInfo("bt2020", "smpte2084", "bt2020nc", "tv", bd, pix_fmt, HDRFormat.HDR10)),
+        (1, True, ColorInfo("bt2020", "smpte2084", "bt2020nc", "pc", bd, pix_fmt, HDRFormat.HDR10)),
+        (2, False, ColorInfo("bt2020", "arib-std-b67", "bt2020nc", "tv", bd, pix_fmt, HDRFormat.HLG)),
+        (2, True, ColorInfo("bt2020", "arib-std-b67", "bt2020nc", "pc", bd, pix_fmt, HDRFormat.HLG)),
     ]
     for hdr_kind, is_full, cinfo in specs:
         row = hdr_kind * 2 + (1 if is_full else 0)
@@ -225,38 +230,61 @@ def _get_10bit_perceptual_luts_numpy() -> Tuple[np.ndarray, np.ndarray]:
         lut_perc[row] = norm.perceptual_luma.astype(np.float32)
         lut_nits_log[row] = (np.log1p(np.maximum(norm.nits, 0.0)) / np.log1p(10000.0)).astype(np.float32)
 
-    _LUT_10BIT_NUMPY = (lut_perc, lut_nits_log)
-    return _LUT_10BIT_NUMPY
+    result = (lut_perc, lut_nits_log)
+    _LUT_BITDEPTH_NUMPY[bd] = result
+    if bd == 10:
+        global _LUT_10BIT_NUMPY
+        _LUT_10BIT_NUMPY = result
+    return result
+
+
+def _get_10bit_perceptual_luts_numpy() -> Tuple[np.ndarray, np.ndarray]:
+    """Precompute exact (6, 1024) LUTs for (perceptual_luma, nits_log) via ``normalize_luma_hdr_aware``."""
+    return _get_perceptual_luts_numpy(10)
+
+
+def color_info_lut_row(color_info: ColorInfo) -> int:
+    """Return LUT row index ``0..5`` matching ``color_info`` (SDR/PQ/HLG × limited/full)."""
+    if color_info.is_pq:
+        hdr_kind = 1
+    elif color_info.is_hlg:
+        hdr_kind = 2
+    else:
+        hdr_kind = 0
+    return hdr_kind * 2 + (1 if color_info.is_full_range else 0)
 
 
 def build_perceptual_input_channels_batch_torch(
     y_batch: Any,
     hdr_kinds: Any,
     is_full_range: Any,
+    bit_depth: int = 10,
 ) -> Any:
     """Vectorized GPU/CPU batch builder for 4-channel perceptual input ``(B, 4, H, W)`` float32.
 
-    Uses a 24 KB L1-resident exact 10-bit LUT derived directly from ``normalize_luma_hdr_aware``
+    Uses an L1-resident exact LUT derived directly from ``normalize_luma_hdr_aware``
     so SDR BT.709 (0), HDR10 PQ (1), and HLG (2) in limited/full range achieve ``< 1e-6``
     (bit-exact on luma & log-nits) parity with ``build_perceptual_input_channels`` / ONNX
     inference with zero CPU-GPU synchronization.
     """
     import torch  # type: ignore[import-not-found]
 
+    bd = int(bit_depth)
+    max_code = (1 << bd) - 1
     dev = y_batch.device
-    dev_key = str(dev)
-    cached = _LUT_10BIT_TORCH_CACHE.get(dev_key)
+    cache_key = (str(dev), bd)
+    cached = _LUT_BITDEPTH_TORCH_CACHE.get(cache_key)
     if cached is None:
-        lp_np, ln_np = _get_10bit_perceptual_luts_numpy()
+        lp_np, ln_np = _get_perceptual_luts_numpy(bd)
         cached = (
             torch.from_numpy(lp_np).to(device=dev, dtype=torch.float32),
             torch.from_numpy(ln_np).to(device=dev, dtype=torch.float32),
         )
-        _LUT_10BIT_TORCH_CACHE[dev_key] = cached
+        _LUT_BITDEPTH_TORCH_CACHE[cache_key] = cached
     lut_perc, lut_nits_log = cached
 
     mode = (hdr_kinds.to(dtype=torch.long) * 2 + is_full_range.to(dtype=torch.long)).clamp_(0, 5)
-    y_idx = y_batch.to(dtype=torch.long).clamp_(0, 1023)
+    y_idx = y_batch.to(dtype=torch.long).clamp_(0, max_code)
     mode_3d = mode.view(-1, 1, 1)
 
     perceptual = lut_perc[mode_3d, y_idx]
