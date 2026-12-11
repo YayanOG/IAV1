@@ -16,6 +16,7 @@
   <img src="https://img.shields.io/badge/ONNX-CUDA%20%7C%20CPU-8B5CF6?style=flat-square" alt="ONNX CUDA CPU">
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Autor-YayanOG-0F172A?style=flat-square" alt="Autor YayanOG">
+  <img src="https://img.shields.io/badge/Licencia-PolyForm%20Noncommercial%201.0.0-EF4444?style=flat-square" alt="Licencia PolyForm Noncommercial 1.0.0">
 </p>
 
 ---
@@ -114,3 +115,12 @@ Si **IAV1** te resulta útil y deseas apoyar el desarrollo continuo, el entrenam
 | **Ethereum (ETH)** | ERC-20 | `0x516D53F67b52e2496BBE3fAAE27cc35CE67987E0` |
 | **Tether (USDT)** | ERC-20 | `0x516D53F67b52e2496BBE3fAAE27cc35CE67987E0` |
 | **USD Coin (USDC)** | ERC-20 | `0x516D53F67b52e2496BBE3fAAE27cc35CE67987E0` |
+
+---
+
+## Licencia
+
+**IAV1** (incluyendo tanto su código fuente como los pesos de los modelos de IA distribuidos) está bajo la licencia **[PolyForm Noncommercial License 1.0.0](LICENSE)** (Copyright © 2026 YayanOG).
+
+- **Gratuito** para uso personal, educativo y no comercial.
+- **Cualquier uso comercial, integración empresarial o acuerdo personalizado** requiere contactar directamente a **YayanOG**.

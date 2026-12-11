@@ -7,7 +7,7 @@ name = "iav1"
 version = "0.1.0"
 description = "Perceptually guided standard AV1 encoding architecture (zero generative hallucination)."
 readme = "README.md"
-license = "BSD-3-Clause-Clear"
+license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
 authors = [{ name = "YayanOG" }]
 requires-python = ">=3.10"
