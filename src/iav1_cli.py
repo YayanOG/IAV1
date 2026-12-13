@@ -88,6 +88,10 @@ def _cmd_encode(args: argparse.Namespace) -> int:
         crf=args.crf,
         preset=args.preset,
         target_bitrate_kbps=args.bitrate,
+        max_bitrate_kbps=args.max_bitrate,
+        rate_control=args.rate_control,
+        passes=args.passes,
+        roi_strength=args.roi_strength,
         bit_depth=args.bit_depth,
         archival_12bit=args.archival_12bit,
         device=args.device,
@@ -190,9 +194,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_enc.add_argument("input", help="Path to source video file.")
     p_enc.add_argument("-o", "--output", required=True, help="Output file path (.mkv, .mp4, .ivf).")
     p_enc.add_argument("--mode", choices=["vod", "live"], default="vod", help="Encoding profile mode.")
+    p_enc.add_argument(
+        "--rate-control",
+        choices=["auto", "capped_crf", "crf", "vbr", "cbr"],
+        default="auto",
+        help="Rate control mode: capped_crf (Capped CRF --mbr), crf (pure CRF), vbr (target avg bitrate), cbr (live streaming).",
+    )
     p_enc.add_argument("--crf", type=int, default=None, help="Override CRF value (1-70).")
     p_enc.add_argument("--preset", type=int, default=None, help="Override SVT-AV1 preset (-1 to 13).")
-    p_enc.add_argument("--bitrate", type=int, default=None, help="Target bitrate in kbps (for live/CBR).")
+    p_enc.add_argument("--bitrate", type=int, default=None, help="Target bitrate in kbps (for VBR/CBR or Capped CRF fallback).")
+    p_enc.add_argument(
+        "--max-bitrate",
+        "--mbr",
+        dest="max_bitrate",
+        type=int,
+        default=None,
+        help="Maximum bitrate cap in kbps for Capped CRF (--rc 0 --mbr).",
+    )
+    p_enc.add_argument(
+        "--passes",
+        type=int,
+        choices=[1, 2],
+        default=1,
+        help="Number of encoding passes (2-pass supported for VBR exact target size).",
+    )
+    p_enc.add_argument(
+        "--roi-strength",
+        choices=["auto", "100", "75", "50"],
+        default="auto",
+        help="AI Delta-QP intensity (auto smoothly attenuates below 1500 kbps; 100 preserves exact unattenuated maps).",
+    )
     p_enc.add_argument(
         "--bit-depth",
         type=int,

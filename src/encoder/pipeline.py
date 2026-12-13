@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -28,7 +28,7 @@ from src.profiles.loader import EncodingProfile, load_profile
 from .binary_resolver import resolve_toolchain
 from .capabilities import EncoderCapabilities, detect_encoder_capabilities
 from .options import EncodeOptions, build_video_filter_chain, write_ffmetadata_chapters
-from .roi_writer import write_roi_map_file
+from .roi_writer import resolve_roi_strength_scale, write_roi_map_file
 from .svt_av1 import (
     EncodeOverrides,
     build_ffmpeg_decode_y4m_command,
@@ -40,6 +40,7 @@ from .svt_av1 import (
     iter_unbuffered_lines,
     parse_ffmpeg_progress_line,
     parse_svt_progress_line,
+    resolve_effective_rate_control,
 )
 
 
@@ -68,9 +69,10 @@ _NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platfo
 NVDEC_COMPATIBLE_CODECS = frozenset({"h264", "hevc", "h265", "av1", "vp9"})
 NVDEC_INCOMPATIBLE_EXTENSIONS = frozenset({".y4m", ".yuv", ".y4m2"})
 OVERLAPPED_QUEUE_MAXSIZE = 16
-Y4M_QUEUE_MAXSIZE = 8
-ANALYSIS_BATCH_SIZE = 12
-STDIN_WRITE_CHUNK_BYTES = 65536
+Y4M_QUEUE_MAXSIZE = 16
+ANALYSIS_BATCH_SIZE = 8
+STDIN_WRITE_CHUNK_BYTES = 1024 * 1024
+FFMPEG_STDOUT_BUFSIZE = 4 * 1024 * 1024
 _PIPELINE_SENTINEL = object()
 
 
@@ -237,8 +239,10 @@ def open_ffmpeg_decoder_with_fallback(
         proc_gpu: Any = None
         try:
             popen_kw: Dict[str, Any] = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
-            if popen_fn is subprocess.Popen and _NO_WINDOW_FLAGS:
-                popen_kw["creationflags"] = _NO_WINDOW_FLAGS
+            if popen_fn is subprocess.Popen:
+                popen_kw["bufsize"] = FFMPEG_STDOUT_BUFSIZE
+                if _NO_WINDOW_FLAGS:
+                    popen_kw["creationflags"] = _NO_WINDOW_FLAGS
             proc_gpu = popen_fn(gpu_cmd, **popen_kw)
             gpu_stderr_sink: deque[str] = deque(maxlen=200)
             gpu_stderr_thread = _start_stderr_drain_thread(
@@ -262,8 +266,10 @@ def open_ffmpeg_decoder_with_fallback(
 
     cpu_cmd = build_ffmpeg_nvdec_command(base_cmd, use_nvdec=False)
     popen_kw_cpu: Dict[str, Any] = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
-    if popen_fn is subprocess.Popen and _NO_WINDOW_FLAGS:
-        popen_kw_cpu["creationflags"] = _NO_WINDOW_FLAGS
+    if popen_fn is subprocess.Popen:
+        popen_kw_cpu["bufsize"] = FFMPEG_STDOUT_BUFSIZE
+        if _NO_WINDOW_FLAGS:
+            popen_kw_cpu["creationflags"] = _NO_WINDOW_FLAGS
     proc_cpu = popen_fn(cpu_cmd, **popen_kw_cpu)
     cpu_stderr_sink: deque[str] = deque(maxlen=200)
     cpu_stderr_thread = _start_stderr_drain_thread(
@@ -460,7 +466,28 @@ def _run_perceptual_analysis_pass(
     """Decode luma frames via FFmpeg (NVDEC with CPU fallback) overlapped with GPU/CPU analysis."""
     width = effective_width if effective_width is not None else stream_info.width
     height = effective_height if effective_height is not None else stream_info.height
-    if target_bit_depth > 8:
+    # Fast path: 8-bit source promoted to 10-bit with no real filters. FFmpeg's
+    # yuv420p -> yuv420p10le luma conversion is exactly ``y10 = y8 << 2`` (verified
+    # max_diff = 0), so decode 8-bit luma (half the pipe/RAM traffic) and let the
+    # neural analyzer index its 10-bit LUT at ``0::4`` (bit-exact Delta-QP parity).
+    source_is_8bit_yuv = (
+        stream_info.color.bit_depth == 8 and str(stream_info.color.pix_fmt).lower().startswith("yuv")
+    )
+    only_format_filter = len(vf_chain) == 1 and vf_chain[0].strip() == "format=yuv420p10le"
+    use_8bit_luma_path = bool(
+        target_bit_depth == 10
+        and source_is_8bit_yuv
+        and only_format_filter
+        and isinstance(analyzer, NeuralPerceptualAnalyzer)
+        and getattr(analyzer, "_ort_session", None) is not None
+        and getattr(analyzer, "_ort_dynamic_batch", False)
+    )
+    if use_8bit_luma_path:
+        vf_chain = []
+        out_pix_fmt = "gray"
+        bytes_per_sample = 1
+        dtype = np.dtype("u1")
+    elif target_bit_depth > 8:
         out_pix_fmt = "gray10le" if target_bit_depth == 10 else "gray12le"
         bytes_per_sample = 2
         dtype = np.dtype("<u2")
@@ -475,10 +502,14 @@ def _run_perceptual_analysis_pass(
         str(ffmpeg_bin),
         "-v",
         "error",
+        "-threads",
+        "0",
         "-i",
         str(input_path),
         "-map",
         "0:v:0",
+        "-filter_threads",
+        "0",
         "-vf",
         ",".join(full_vf),
         "-pix_fmt",
@@ -491,8 +522,6 @@ def _run_perceptual_analysis_pass(
     # Build ColorInfo matching the decoded internal bit depth for accurate normalization
     effective_color = stream_info.color
     if effective_color.bit_depth != target_bit_depth:
-        from dataclasses import replace
-
         effective_color = replace(effective_color, bit_depth=target_bit_depth)
 
     analyzer.reset()
@@ -611,6 +640,270 @@ def _run_perceptual_analysis_pass(
     return analyses, actual_hwaccel
 
 
+def _create_perceptual_analyzer(
+    profile: EncodingProfile,
+    device: str,
+    analyzer_mode: str,
+    analyzer: Optional[BasePerceptualAnalyzer],
+    model_path: Optional[Path | str],
+) -> BasePerceptualAnalyzer:
+    selected_mode = (analyzer_mode or profile.analyzer.analyzer_mode or "auto").lower()
+    has_explicit_model = model_path is not None and Path(model_path).is_file()
+    if analyzer is not None:
+        return analyzer
+    if selected_mode == "neural":
+        return NeuralPerceptualAnalyzer(
+            config=profile.analyzer,
+            device=device,
+            model_path=model_path,
+        )
+    if selected_mode == "auto" and (
+        has_explicit_model or any(p.is_file() for p in DEFAULT_MODEL_CANDIDATES)
+    ):
+        return NeuralPerceptualAnalyzer(
+            config=profile.analyzer,
+            device=device,
+            model_path=model_path,
+        )
+    return HybridPerceptualAnalyzer(
+        config=profile.analyzer,
+        device=device,
+    )
+
+
+def _run_svt_encode_pass(
+    *,
+    svt_cmd: List[str],
+    y4m_cmd: List[str],
+    eff_w: int,
+    eff_h: int,
+    target_bit_depth: int,
+    stream_info: VideoStreamInfo,
+    input_path: Path,
+    effective_hwaccel: str,
+    work_dir: Path,
+    est_total_frames: int,
+    t_pipeline_start: float,
+    stage_label: str,
+    source_fps: float,
+    percent_range: Tuple[float, float],
+    warnings: List[str],
+    cancel_event: Optional[threading.Event],
+    emit_progress: Callable[[Dict[str, Any]], None],
+    pass_tag: str = "single",
+) -> Dict[str, Any]:
+    """Execute one SVT-AV1 encode pass: FFmpeg (NVDEC/CPU) -> bounded queue -> SvtAv1EncApp stdin.
+
+    SvtAv1EncApp consumes its ``--roi-map-file`` entirely at start-up (verified: it blocks
+    until EOF before reading stdin), so the perceptual ROI map must be complete before the
+    encode starts; therefore the cheap luma-only analysis pass runs first and every encode
+    pass here only decodes the source once.
+    """
+    use_nvdec_encode = should_use_nvdec(effective_hwaccel, stream_info.codec_name, input_path)
+    y4m_chunk_size = max(1024 * 1024, eff_w * eff_h * (3 if target_bit_depth > 8 else 2))
+    dec_proc, first_y4m_chunk, hwaccel_used = open_ffmpeg_decoder_with_fallback(
+        base_cmd=y4m_cmd,
+        first_read_fn=lambda s: s.read(y4m_chunk_size) if s is not None else b"",
+        use_nvdec=use_nvdec_encode,
+    )
+
+    svt_stdout_log = work_dir / f"svt_stdout_{pass_tag}.log"
+    svt_stderr_log = work_dir / f"svt_stderr_{pass_tag}.log"
+    t_encode_start = time.perf_counter()
+    pct_lo, pct_hi = percent_range
+    pct_span = max(0.0, pct_hi - pct_lo)
+    emit_progress(
+        build_progress_payload(
+            stage=stage_label,
+            current_frame=0,
+            total_frames=est_total_frames,
+            elapsed_sec=t_encode_start - t_pipeline_start,
+            stage_elapsed_sec=0.0,
+            percent_override=pct_lo,
+            source_fps=source_fps,
+        )
+    )
+
+    with svt_stdout_log.open("wb") as svt_out_fh, svt_stderr_log.open("wb") as svt_err_fh:
+        enc_proc = subprocess.Popen(
+            svt_cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            creationflags=_NO_WINDOW_FLAGS,
+        )
+
+        prog_lock = threading.Lock()
+        prog_state: Dict[str, Any] = {"last_emit": 0.0, "last_frame": 0, "svt_encoding_seen": False}
+        pipe_cancel = threading.Event()
+
+        def _abort_encode_pipes() -> None:
+            pipe_cancel.set()
+            if enc_proc.stdin is not None:
+                try:
+                    enc_proc.stdin.close()
+                except Exception:
+                    pass
+            if dec_proc.stdout is not None:
+                try:
+                    dec_proc.stdout.close()
+                except Exception:
+                    pass
+            if dec_proc.poll() is None:
+                _terminate_process_quietly(dec_proc)
+            if cancel_event is not None and cancel_event.is_set() and enc_proc.poll() is None:
+                _terminate_process_quietly(enc_proc)
+
+        def _drain_svt_stream(pipe: Any, log_fh: Any, is_stderr: bool = False) -> None:
+            if pipe is None:
+                return
+            try:
+                for line in iter_unbuffered_lines(pipe):
+                    try:
+                        log_fh.write((line + "\n").encode("utf-8", errors="replace"))
+                    except Exception:
+                        pass
+                    stripped = line.strip()
+                    parsed = parse_svt_progress_line(line) or parse_ffmpeg_progress_line(line)
+                    if parsed is None:
+                        if stripped.lower().startswith("encoding"):
+                            with prog_lock:
+                                prog_state["svt_encoding_seen"] = True
+                        elif stripped.isdigit():
+                            with prog_lock:
+                                seen = bool(prog_state["svt_encoding_seen"])
+                            if seen:
+                                parsed = {"current_frame": int(stripped), "total_frames": None}
+                    if parsed is not None:
+                        curr_f = int(parsed["current_frame"])
+                        tot_f = int(parsed.get("total_frames") or est_total_frames)
+                        tot_f = max(tot_f, est_total_frames, curr_f, 1)
+                        now = time.perf_counter()
+                        should_emit = False
+                        with prog_lock:
+                            if curr_f > prog_state["last_frame"]:
+                                prog_state["last_frame"] = curr_f
+                            if (
+                                (now - prog_state["last_emit"]) >= 0.35
+                                or curr_f >= tot_f
+                                or (curr_f > 0 and prog_state["last_emit"] == 0.0)
+                            ):
+                                prog_state["last_emit"] = now
+                                should_emit = True
+                        if should_emit:
+                            frac = max(0.0, min(1.0, curr_f / float(tot_f)))
+                            emit_progress(
+                                build_progress_payload(
+                                    stage=stage_label,
+                                    current_frame=curr_f,
+                                    total_frames=tot_f,
+                                    elapsed_sec=now - t_pipeline_start,
+                                    stage_elapsed_sec=now - t_encode_start,
+                                    fps_override=parsed.get("fps"),
+                                    percent_override=pct_lo + frac * pct_span,
+                                    source_fps=source_fps,
+                                )
+                            )
+                    elif is_stderr and ("Svt[error]" in stripped or "Error" in stripped):
+                        warnings.append(stripped)
+            finally:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+                # If SVT-AV1 exited early before EOF on stdin, wake up decoder & consumer immediately
+                if is_stderr and enc_proc.poll() is not None and not pipe_cancel.is_set():
+                    _abort_encode_pipes()
+
+        t_svt_out = threading.Thread(
+            target=_drain_svt_stream,
+            args=(enc_proc.stdout, svt_out_fh, False),
+            name=f"iav1-svt-stdout-{pass_tag}",
+            daemon=True,
+        )
+        t_svt_err = threading.Thread(
+            target=_drain_svt_stream,
+            args=(enc_proc.stderr, svt_err_fh, True),
+            name=f"iav1-svt-stderr-{pass_tag}",
+            daemon=True,
+        )
+        t_svt_out.start()
+        t_svt_err.start()
+
+        def _produce_y4m(emit: Callable[[Any], bool], cancel: threading.Event) -> None:
+            if first_y4m_chunk and not emit(first_y4m_chunk):
+                return
+            assert dec_proc.stdout is not None
+            while not cancel.is_set() and not pipe_cancel.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    cancel.set()
+                    break
+                if enc_proc.poll() is not None:
+                    cancel.set()
+                    break
+                try:
+                    chunk = dec_proc.stdout.read(y4m_chunk_size)
+                except (OSError, ValueError):
+                    break
+                if not chunk:
+                    break
+                if not emit(chunk):
+                    break
+
+        def _consume_y4m(chunk: bytes, cancel: threading.Event) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                cancel.set()
+                return
+            if not _write_all_cancellable(enc_proc.stdin, chunk, cancel, proc=enc_proc):
+                pipe_cancel.set()
+
+        try:
+            run_overlapped_pipeline(
+                producer_fn=_produce_y4m,
+                consumer_fn=_consume_y4m,
+                queue_maxsize=_safe_queue_maxsize(Y4M_QUEUE_MAXSIZE, 8),
+                cancel_event=pipe_cancel,
+                on_cancel=_abort_encode_pipes,
+            )
+        finally:
+            if enc_proc.stdin is not None:
+                try:
+                    enc_proc.stdin.close()
+                except Exception:
+                    pass
+            if dec_proc.stdout is not None:
+                try:
+                    dec_proc.stdout.close()
+                except Exception:
+                    pass
+
+        if cancel_event is not None and cancel_event.is_set():
+            _terminate_process_quietly(enc_proc)
+            _terminate_process_quietly(dec_proc)
+            t_svt_out.join(timeout=2.0)
+            t_svt_err.join(timeout=2.0)
+            raise InterruptedError("Encoding cancelled by user.")
+
+        enc_rc = enc_proc.wait()
+        t_svt_out.join(timeout=2.0)
+        t_svt_err.join(timeout=2.0)
+        if dec_proc.poll() is None:
+            _terminate_process_quietly(dec_proc)
+        dec_msg = _collect_drained_stderr(dec_proc)
+        dec_rc = dec_proc.wait()
+
+    enc_stderr = svt_stderr_log.read_bytes() if svt_stderr_log.exists() else b""
+    return {
+        "hwaccel_used": hwaccel_used,
+        "enc_rc": enc_rc,
+        "dec_rc": dec_rc,
+        "enc_stderr": enc_stderr.decode("utf-8", errors="replace").strip(),
+        "dec_stderr": dec_msg,
+    }
+
+
+
 def encode_video(
     input_path: Path | str,
     output_path: Path | str,
@@ -618,6 +911,10 @@ def encode_video(
     crf: Optional[int] = None,
     preset: Optional[int] = None,
     target_bitrate_kbps: Optional[int] = None,
+    max_bitrate_kbps: Optional[int] = None,
+    rate_control: Optional[str] = None,
+    passes: int = 1,
+    roi_strength: str = "auto",
     bit_depth: int = 10,
     archival_12bit: bool = False,
     device: str = "auto",
@@ -808,30 +1105,77 @@ def encode_video(
             effective_hwaccel = encode_options.hwaccel
         hwaccel_used = "cpu"
 
-        if enable_roi and capabilities.supports("--roi-map-file"):
-            selected_mode = (analyzer_mode or profile.analyzer.analyzer_mode or "auto").lower()
-            has_explicit_model = model_path is not None and Path(model_path).is_file()
-            if analyzer is not None:
-                active_analyzer = analyzer
-            elif selected_mode == "neural":
-                active_analyzer = NeuralPerceptualAnalyzer(
-                    config=profile.analyzer,
-                    device=device,
-                    model_path=model_path,
-                )
-            elif selected_mode == "auto" and (
-                has_explicit_model or any(p.is_file() for p in DEFAULT_MODEL_CANDIDATES)
-            ):
-                active_analyzer = NeuralPerceptualAnalyzer(
-                    config=profile.analyzer,
-                    device=device,
-                    model_path=model_path,
-                )
-            else:
-                active_analyzer = HybridPerceptualAnalyzer(
-                    config=profile.analyzer,
-                    device=device,
-                )
+        overrides = EncodeOverrides(
+            crf=crf,
+            preset=preset,
+            target_bitrate_kbps=target_bitrate_kbps,
+            max_bitrate_kbps=max_bitrate_kbps,
+            rate_control=rate_control,
+            passes=passes,
+            use_psy_tuning=use_psy_tuning,
+            use_roi_map=enable_roi and capabilities.supports("--roi-map-file"),
+        )
+        rc_name, eff_bitrate_kbps, eff_passes = resolve_effective_rate_control(
+            profile=profile,
+            overrides=overrides,
+            encode_options=encode_options,
+        )
+        eff_roi_strength_opt = roi_strength
+        if (
+            (not eff_roi_strength_opt or eff_roi_strength_opt == "auto")
+            and encode_options is not None
+            and encode_options.roi_strength != "auto"
+        ):
+            eff_roi_strength_opt = encode_options.roi_strength
+        roi_strength_scale = resolve_roi_strength_scale(
+            roi_strength=eff_roi_strength_opt,
+            effective_bitrate_kbps=eff_bitrate_kbps,
+            rate_control=rc_name,
+        )
+
+        # Compute effective output FPS for real-time speed_x telemetry
+        source_fps = float(stream_info.fps or 24.0)
+        if encode_options is not None:
+            fm = str(encode_options.fps_mode or "same").strip().lower()
+            if fm and fm != "same":
+                try:
+                    parsed_fps = float(fm)
+                    if parsed_fps > 0:
+                        source_fps = parsed_fps
+                except ValueError:
+                    pass
+            elif str(encode_options.deinterlace or "").endswith("_bob") and source_fps > 0:
+                source_fps *= 2.0
+
+        y4m_cmd = build_ffmpeg_decode_y4m_command(
+            ffmpeg_binary=ffmpeg_bin,
+            input_path=in_path,
+            pixel_plan=pixel_plan,
+            vf_chain=full_vf_chain,
+        )
+        encoded_ivf = work_dir / "encoded.ivf"
+        use_roi_active = bool(enable_roi and capabilities.supports("--roi-map-file"))
+
+        # Stage 1 (GPU): luma-only decode + ONNX analysis -> complete Delta-QP ROI map on disk.
+        # SvtAv1EncApp reads --roi-map-file fully at start-up, so the map must exist before encoding.
+        analysis_pct_end = 10.0 if use_roi_active else 0.0
+        if use_roi_active:
+            active_analyzer = _create_perceptual_analyzer(
+                profile=profile,
+                device=device,
+                analyzer_mode=analyzer_mode,
+                analyzer=analyzer,
+                model_path=model_path,
+            )
+
+            def _analysis_progress(payload: Dict[str, Any]) -> None:
+                scaled = dict(payload)
+                scaled["percent"] = round(float(payload.get("percent", 0.0)) * analysis_pct_end / 100.0, 1)
+                scaled["source_fps"] = round(source_fps, 3)
+                if payload.get("fps"):
+                    scaled["speed_x"] = round(float(payload["fps"]) / max(source_fps, 1e-6), 2)
+                _emit_progress(scaled)
+
             analyses, hwaccel_used = _run_perceptual_analysis_pass(
                 ffmpeg_bin=ffmpeg_bin,
                 input_path=in_path,
@@ -845,7 +1189,7 @@ def encode_video(
                 cancel_event=cancel_event,
                 total_frames_hint=est_total_frames,
                 t_pipeline_start=t_start,
-                progress_callback=progress_callback,
+                progress_callback=_analysis_progress,
             )
             if analyzer is None:
                 del active_analyzer
@@ -861,241 +1205,116 @@ def encode_video(
                     width=eff_w,
                     height=eff_h,
                     block_size=profile.analyzer.block_size,
+                    strength_scale=roi_strength_scale,
                 )
                 analyzer_backend = analyses[0].backend
                 avg_analysis_ms = round(
                     sum(a.analysis_time_ms for a in analyses) / float(len(analyses)), 3
                 )
-                counts = Counter(a.scene_type.value for a in analyses)
-                scene_dist = dict(counts)
+                scene_dist = dict(Counter(a.scene_type.value for a in analyses))
+            del analyses
 
-        encoded_ivf = work_dir / "encoded.ivf"
-        overrides = EncodeOverrides(
-            crf=crf,
-            preset=preset,
-            target_bitrate_kbps=target_bitrate_kbps,
-            use_psy_tuning=use_psy_tuning,
-            use_roi_map=enable_roi and roi_map_path is not None,
-        )
-        svt_cmd, svt_warnings = build_svt_av1_command(
-            svt_binary=svt_bin,
-            output_ivf=encoded_ivf,
-            stream_info=stream_info,
-            pixel_plan=pixel_plan,
-            profile=profile,
-            capabilities=capabilities,
-            overrides=overrides,
-            roi_map_path=roi_map_path,
-            hdr10plus_json_path=hdr10plus_json,
-            dovi_rpu_path=dovi_rpu,
-            input_source="stdin",
-            encode_options=encode_options,
-        )
-        warnings.extend(svt_warnings)
+        overrides = replace(overrides, use_roi_map=roi_map_path is not None)
+        svt_cmd: List[str] = []
 
-        y4m_cmd = build_ffmpeg_decode_y4m_command(
-            ffmpeg_binary=ffmpeg_bin,
-            input_path=in_path,
-            pixel_plan=pixel_plan,
-            vf_chain=full_vf_chain,
-        )
-
-        # Overlapped Producer (FFmpeg NVDEC -> bounded queue) -> Consumer (CPU SVT-AV1 stdin)
-        use_nvdec_encode = should_use_nvdec(effective_hwaccel, stream_info.codec_name, in_path)
-        y4m_chunk_size = max(1024 * 1024, eff_w * eff_h * (3 if pixel_plan.target_bit_depth > 8 else 2))
-        dec_proc, first_y4m_chunk, hwaccel_used = open_ffmpeg_decoder_with_fallback(
-            base_cmd=y4m_cmd,
-            first_read_fn=lambda s: s.read(y4m_chunk_size) if s is not None else b"",
-            use_nvdec=use_nvdec_encode,
-        )
-
-        svt_stdout_log = work_dir / "svt_stdout.log"
-        svt_stderr_log = work_dir / "svt_stderr.log"
-        t_encode_start = time.perf_counter()
-        _emit_progress(
-            build_progress_payload(
-                stage="Codificando IAV1",
-                current_frame=0,
-                total_frames=est_total_frames,
-                elapsed_sec=t_encode_start - t_start,
-                stage_elapsed_sec=0.0,
-            )
-        )
-
-        with svt_stdout_log.open("wb") as svt_out_fh, svt_stderr_log.open("wb") as svt_err_fh:
-            enc_proc = subprocess.Popen(
-                svt_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                bufsize=0,
-                creationflags=_NO_WINDOW_FLAGS,
+        def _encode_pass(cmd: List[str], label: str, pct: Tuple[float, float], tag: str) -> Dict[str, Any]:
+            return _run_svt_encode_pass(
+                svt_cmd=cmd,
+                y4m_cmd=y4m_cmd,
+                eff_w=eff_w,
+                eff_h=eff_h,
+                target_bit_depth=pixel_plan.target_bit_depth,
+                stream_info=stream_info,
+                input_path=in_path,
+                effective_hwaccel=effective_hwaccel,
+                work_dir=work_dir,
+                est_total_frames=est_total_frames,
+                t_pipeline_start=t_start,
+                stage_label=label,
+                source_fps=source_fps,
+                percent_range=pct,
+                warnings=warnings,
+                cancel_event=cancel_event,
+                emit_progress=_emit_progress,
+                pass_tag=tag,
             )
 
-            prog_lock = threading.Lock()
-            prog_state: Dict[str, Any] = {
-                "last_emit": 0.0,
-                "last_frame": 0,
-                "svt_encoding_seen": False,
-            }
-            pipe_cancel = threading.Event()
-
-            def _abort_encode_pipes() -> None:
-                pipe_cancel.set()
-                if enc_proc.stdin is not None:
-                    try:
-                        enc_proc.stdin.close()
-                    except Exception:
-                        pass
-                if dec_proc.stdout is not None:
-                    try:
-                        dec_proc.stdout.close()
-                    except Exception:
-                        pass
-                if dec_proc.poll() is None:
-                    _terminate_process_quietly(dec_proc)
-                if cancel_event is not None and cancel_event.is_set() and enc_proc.poll() is None:
-                    _terminate_process_quietly(enc_proc)
-
-            def _drain_svt_stream(pipe: Any, log_fh: Any, is_stderr: bool = False) -> None:
-                if pipe is None:
-                    return
-                try:
-                    for line in iter_unbuffered_lines(pipe):
-                        try:
-                            log_fh.write((line + "\n").encode("utf-8", errors="replace"))
-                        except Exception:
-                            pass
-                        stripped = line.strip()
-                        parsed = parse_svt_progress_line(line) or parse_ffmpeg_progress_line(line)
-                        if parsed is None:
-                            if stripped.lower().startswith("encoding"):
-                                with prog_lock:
-                                    prog_state["svt_encoding_seen"] = True
-                            elif stripped.isdigit():
-                                with prog_lock:
-                                    seen = bool(prog_state["svt_encoding_seen"])
-                                if seen:
-                                    parsed = {"current_frame": int(stripped), "total_frames": None}
-                        if parsed is not None:
-                            curr_f = int(parsed["current_frame"])
-                            tot_f = int(parsed.get("total_frames") or est_total_frames)
-                            tot_f = max(tot_f, est_total_frames, curr_f, 1)
-                            now = time.perf_counter()
-                            should_emit = False
-                            with prog_lock:
-                                if curr_f > prog_state["last_frame"]:
-                                    prog_state["last_frame"] = curr_f
-                                if (now - prog_state["last_emit"]) >= 0.35 or curr_f >= tot_f or (curr_f > 0 and prog_state["last_emit"] == 0.0):
-                                    prog_state["last_emit"] = now
-                                    should_emit = True
-                            if should_emit:
-                                _emit_progress(
-                                    build_progress_payload(
-                                        stage="Codificando IAV1",
-                                        current_frame=curr_f,
-                                        total_frames=tot_f,
-                                        elapsed_sec=now - t_start,
-                                        stage_elapsed_sec=now - t_encode_start,
-                                        fps_override=parsed.get("fps"),
-                                    )
-                                )
-                        elif is_stderr and ("Svt[error]" in stripped or "Error" in stripped):
-                            # Surface real SVT-AV1 errors immediately in logs/warnings
-                            warnings.append(stripped)
-                finally:
-                    try:
-                        pipe.close()
-                    except Exception:
-                        pass
-                    # If SVT-AV1 exited early before EOF on stdin, wake up decoder & consumer immediately
-                    if is_stderr and enc_proc.poll() is not None and not pipe_cancel.is_set():
-                        _abort_encode_pipes()
-
-            t_svt_out = threading.Thread(
-                target=_drain_svt_stream,
-                args=(enc_proc.stdout, svt_out_fh, False),
-                name="iav1-svt-stdout",
-                daemon=True,
+        def _pass_failure(prefix: str, stats: Dict[str, Any]) -> RuntimeError:
+            return RuntimeError(
+                f"{prefix} (rc={stats['enc_rc']}, dec_rc={stats['dec_rc']}):\n"
+                f"SVT stderr: {stats['enc_stderr']}\nFFmpeg stderr: {stats['dec_stderr']}"
             )
-            t_svt_err = threading.Thread(
-                target=_drain_svt_stream,
-                args=(enc_proc.stderr, svt_err_fh, True),
-                name="iav1-svt-stderr",
-                daemon=True,
+
+        if eff_passes == 2:
+            # 2-Pass VBR: Pass 1 writes rate-control stats, Pass 2 produces the final bitstream.
+            # Both passes reuse the same ROI map (GPU inference runs only once).
+            stats_file = work_dir / "svtav1_2pass.stat"
+            svt_cmd_p1, svt_warn_p1 = build_svt_av1_command(
+                svt_binary=svt_bin,
+                output_ivf=None,
+                stream_info=stream_info,
+                pixel_plan=pixel_plan,
+                profile=profile,
+                capabilities=capabilities,
+                overrides=overrides,
+                roi_map_path=roi_map_path,
+                hdr10plus_json_path=hdr10plus_json,
+                dovi_rpu_path=dovi_rpu,
+                input_source="stdin",
+                encode_options=encode_options,
+                pass_number=1,
+                stats_file=stats_file,
             )
-            t_svt_out.start()
-            t_svt_err.start()
+            warnings.extend(svt_warn_p1)
+            mid_pct = analysis_pct_end + (99.0 - analysis_pct_end) / 2.0
+            p1_stats = _encode_pass(svt_cmd_p1, "Pasada 1/2", (analysis_pct_end, mid_pct), "pass1")
+            hwaccel_used = str(p1_stats["hwaccel_used"])
+            if p1_stats["enc_rc"] != 0 or not stats_file.exists() or stats_file.stat().st_size == 0:
+                raise _pass_failure("SvtAv1EncApp Pass 1 failed", p1_stats)
 
-            def _produce_y4m(emit: Callable[[Any], bool], cancel: threading.Event) -> None:
-                if first_y4m_chunk and not emit(first_y4m_chunk):
-                    return
-                assert dec_proc.stdout is not None
-                while not cancel.is_set() and not pipe_cancel.is_set():
-                    if cancel_event is not None and cancel_event.is_set():
-                        cancel.set()
-                        break
-                    if enc_proc.poll() is not None:
-                        cancel.set()
-                        break
-                    try:
-                        chunk = dec_proc.stdout.read(y4m_chunk_size)
-                    except (OSError, ValueError):
-                        break
-                    if not chunk:
-                        break
-                    if not emit(chunk):
-                        break
-
-            def _consume_y4m(chunk: bytes, cancel: threading.Event) -> None:
-                if cancel_event is not None and cancel_event.is_set():
-                    cancel.set()
-                    return
-                if not _write_all_cancellable(enc_proc.stdin, chunk, cancel, proc=enc_proc):
-                    pipe_cancel.set()
-
-            try:
-                run_overlapped_pipeline(
-                    producer_fn=_produce_y4m,
-                    consumer_fn=_consume_y4m,
-                    queue_maxsize=_safe_queue_maxsize(Y4M_QUEUE_MAXSIZE, 8),
-                    cancel_event=pipe_cancel,
-                    on_cancel=_abort_encode_pipes,
-                )
-            finally:
-                if enc_proc.stdin is not None:
-                    try:
-                        enc_proc.stdin.close()
-                    except Exception:
-                        pass
-                if dec_proc.stdout is not None:
-                    try:
-                        dec_proc.stdout.close()
-                    except Exception:
-                        pass
-
-            if cancel_event is not None and cancel_event.is_set():
-                _terminate_process_quietly(enc_proc)
-                _terminate_process_quietly(dec_proc)
-                t_svt_out.join(timeout=2.0)
-                t_svt_err.join(timeout=2.0)
-                raise InterruptedError("Encoding cancelled by user.")
-
-            enc_rc = enc_proc.wait()
-            t_svt_out.join(timeout=2.0)
-            t_svt_err.join(timeout=2.0)
-            if dec_proc.poll() is None:
-                _terminate_process_quietly(dec_proc)
-            dec_msg = _collect_drained_stderr(dec_proc)
-            dec_rc = dec_proc.wait()
-
-        enc_stderr = svt_stderr_log.read_bytes() if svt_stderr_log.exists() else b""
-        if enc_rc != 0 or not encoded_ivf.exists() or encoded_ivf.stat().st_size == 0:
-            err_msg = enc_stderr.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(
-                f"SvtAv1EncApp failed (rc={enc_rc}, dec_rc={dec_rc}):\n"
-                f"SVT stderr: {err_msg}\nFFmpeg stderr: {dec_msg}"
+            svt_cmd, svt_warn_p2 = build_svt_av1_command(
+                svt_binary=svt_bin,
+                output_ivf=encoded_ivf,
+                stream_info=stream_info,
+                pixel_plan=pixel_plan,
+                profile=profile,
+                capabilities=capabilities,
+                overrides=overrides,
+                roi_map_path=roi_map_path,
+                hdr10plus_json_path=hdr10plus_json,
+                dovi_rpu_path=dovi_rpu,
+                input_source="stdin",
+                encode_options=encode_options,
+                pass_number=2,
+                stats_file=stats_file,
             )
+            for w in svt_warn_p2:
+                if w not in warnings:
+                    warnings.append(w)
+            p2_stats = _encode_pass(svt_cmd, "Pasada 2/2", (mid_pct, 99.0), "pass2")
+            hwaccel_used = str(p2_stats["hwaccel_used"])
+            if p2_stats["enc_rc"] != 0 or not encoded_ivf.exists() or encoded_ivf.stat().st_size == 0:
+                raise _pass_failure("SvtAv1EncApp Pass 2 failed", p2_stats)
+        else:
+            svt_cmd, svt_warnings = build_svt_av1_command(
+                svt_binary=svt_bin,
+                output_ivf=encoded_ivf,
+                stream_info=stream_info,
+                pixel_plan=pixel_plan,
+                profile=profile,
+                capabilities=capabilities,
+                overrides=overrides,
+                roi_map_path=roi_map_path,
+                hdr10plus_json_path=hdr10plus_json,
+                dovi_rpu_path=dovi_rpu,
+                input_source="stdin",
+                encode_options=encode_options,
+            )
+            warnings.extend(svt_warnings)
+            run_stats = _encode_pass(svt_cmd, "Codificando IAV1", (analysis_pct_end, 99.0), "single")
+            hwaccel_used = str(run_stats["hwaccel_used"])
+            if run_stats["enc_rc"] != 0 or not encoded_ivf.exists() or encoded_ivf.stat().st_size == 0:
+                raise _pass_failure("SvtAv1EncApp failed", run_stats)
 
         # Mux final output (or copy IVF directly if user asked for .ivf)
         _emit_progress(
@@ -1105,6 +1324,7 @@ def encode_video(
                 total_frames=est_total_frames,
                 elapsed_sec=time.perf_counter() - t_start,
                 percent_override=99.0,
+                source_fps=source_fps,
             )
         )
         if out_path.suffix.lower() == ".ivf":
@@ -1151,6 +1371,7 @@ def encode_video(
             total_frames=frames,
             elapsed_sec=elapsed,
             percent_override=100.0,
+            source_fps=source_fps,
         )
     )
 

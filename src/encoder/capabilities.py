@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import re
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import FrozenSet
+from typing import Dict, FrozenSet, Tuple
+
+_NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+_CAPABILITIES_CACHE: Dict[Tuple[str, int, int], "EncoderCapabilities"] = {}
 
 
 @dataclass(frozen=True)
@@ -57,7 +61,22 @@ def parse_svt_help_output(help_text: str, version_text: str = "") -> EncoderCapa
 
 
 def detect_encoder_capabilities(svt_binary: Path | str) -> EncoderCapabilities:
-    """Run ``SvtAv1EncApp --version`` and ``--help`` to inspect supported flags dynamically."""
+    """Run ``SvtAv1EncApp --version`` and ``--help`` to inspect supported flags dynamically.
+
+    Results are cached in-process by ``(resolved_path, mtime_ns, size)`` to avoid
+    spawning two extra probe subprocesses on repeated encodes.
+    """
+    bin_path = Path(svt_binary)
+    cache_key: Tuple[str, int, int] | None = None
+    try:
+        st = bin_path.stat()
+        cache_key = (str(bin_path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+        cached = _CAPABILITIES_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    except OSError:
+        cache_key = None
+
     ver_proc = subprocess.run(
         [str(svt_binary), "--version"],
         capture_output=True,
@@ -65,6 +84,7 @@ def detect_encoder_capabilities(svt_binary: Path | str) -> EncoderCapabilities:
         encoding="utf-8",
         errors="replace",
         timeout=15,
+        creationflags=_NO_WINDOW_FLAGS,
     )
     help_proc = subprocess.run(
         [str(svt_binary), "--help"],
@@ -73,7 +93,11 @@ def detect_encoder_capabilities(svt_binary: Path | str) -> EncoderCapabilities:
         encoding="utf-8",
         errors="replace",
         timeout=15,
+        creationflags=_NO_WINDOW_FLAGS,
     )
     version_text = (ver_proc.stdout + "\n" + ver_proc.stderr).strip()
     help_text = (help_proc.stdout + "\n" + help_proc.stderr).strip()
-    return parse_svt_help_output(help_text=help_text, version_text=version_text)
+    caps = parse_svt_help_output(help_text=help_text, version_text=version_text)
+    if cache_key is not None:
+        _CAPABILITIES_CACHE[cache_key] = caps
+    return caps

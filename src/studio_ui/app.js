@@ -822,15 +822,70 @@
     };
   }
 
+  const QUALITY_MODES = {
+    capped_crf: {
+      label: "Tope Inteligente",
+      hint: "CRF constante con techo de kbps: ahorra en escenas fáciles y sube solo hasta el tope.",
+    },
+    crf: {
+      label: "CRF",
+      hint: "Calidad estable sin techo de bitrate: el tamaño depende del contenido.",
+    },
+    vbr: {
+      label: "VBR",
+      hint: "Bitrate medio objetivo para un tamaño de archivo predecible; 2 pasadas lo afinan.",
+    },
+    cbr: {
+      label: "CBR en vivo",
+      hint: "Bitrate fijo y baja latencia: pensado solo para streaming en directo.",
+    },
+  };
+
+  function qualityMode() {
+    const v = $("encode-mode").value;
+    return Object.prototype.hasOwnProperty.call(QUALITY_MODES, v) ? v : "crf";
+  }
+
+  /** Show only the controls relevant to the selected quality-control mode. */
+  function updateQualityPanel() {
+    const m = qualityMode();
+    $("vod-crf-group").classList.toggle("hidden", m === "vbr" || m === "cbr");
+    $("capped-bitrate-group").classList.toggle("hidden", m !== "capped_crf");
+    $("live-bitrate-group").classList.toggle("hidden", m !== "vbr" && m !== "cbr");
+    $("vbr-passes-group").classList.toggle("hidden", m !== "vbr");
+    $("encode-crf-label").textContent = m === "capped_crf" ? "CRF base (calidad objetivo)" : "Calidad Constante (CRF)";
+    $("encode-bitrate-label").textContent = m === "cbr" ? "Bitrate Fijo (kbps)" : "Bitrate Promedio (kbps)";
+    $("encode-bitrate-hint").textContent =
+      m === "cbr"
+        ? "Tasa constante para transmisión en directo (baja latencia)."
+        : "Tamaño de archivo predecible alrededor de este bitrate medio.";
+    $("quality-mode-hint").textContent = QUALITY_MODES[m].hint;
+    const isStd = selectedEngine() === "svt_standard";
+    $("roi-strength-group").classList.toggle("hidden", isStd);
+  }
+
+  function qualityRateText() {
+    const m = qualityMode();
+    if (m === "capped_crf") return `CRF ${$("encode-crf").value} + tope ${$("encode-maxbitrate").value} kbps`;
+    if (m === "vbr") return `${$("encode-bitrate").value} kbps VBR${$("encode-two-pass").checked ? " (2 pasadas)" : ""}`;
+    if (m === "cbr") return `${$("encode-bitrate").value} kbps CBR`;
+    return `CRF ${$("encode-crf").value}`;
+  }
+
   function buildFullEncodePayload() {
+    const qm = qualityMode();
     return {
       input_path: state.source ? state.source.path : "",
       output_path: $("output-path").value.trim(),
       engine: selectedEngine(),
-      mode: $("encode-mode").value,
+      mode: qm === "cbr" ? "live" : "vod",
+      rate_control: qm,
       preset: Number($("encode-preset").value),
       crf: Number($("encode-crf").value),
       bitrate: Number($("encode-bitrate").value),
+      max_bitrate: Number($("encode-maxbitrate").value),
+      passes: qm === "vbr" && $("encode-two-pass").checked ? 2 : 1,
+      roi_strength: $("encode-roi-strength").value,
       bit_depth: Number($("encode-bitdepth").value),
       archival_12bit: $("encode-archival12").checked,
       device: $("encode-device").value,
@@ -851,12 +906,13 @@
         });
       }
     }
-    if (cfg.mode) {
-      $("encode-mode").value = cfg.mode;
-      const isLive = cfg.mode === "live";
-      $("vod-crf-group").classList.toggle("hidden", isLive);
-      $("live-bitrate-group").classList.toggle("hidden", !isLive);
-    }
+    // Backward compatible with presets saved before the 4-mode selector (mode: vod|live)
+    const cfgRc = cfg.rate_control && QUALITY_MODES[cfg.rate_control] ? cfg.rate_control : cfg.mode === "live" ? "cbr" : cfg.mode ? "crf" : null;
+    if (cfgRc) $("encode-mode").value = cfgRc;
+    if (cfg.max_bitrate != null) $("encode-maxbitrate").value = String(cfg.max_bitrate);
+    if (cfg.passes != null) $("encode-two-pass").checked = Number(cfg.passes) === 2;
+    if (cfg.roi_strength) $("encode-roi-strength").value = String(cfg.roi_strength);
+    updateQualityPanel();
     if (cfg.preset != null) {
       $("encode-preset").value = String(cfg.preset);
       $("encode-preset-val").textContent = `Preset ${cfg.preset}`;
@@ -966,10 +1022,9 @@
       eng === "svt_standard"
         ? "SVT-AV1 Estándar"
         : `IAV1 Neural (${state.selectedModelName || "Latest"})`;
-    const mode = $("encode-mode").value;
     const preset = $("encode-preset").value;
     const bitDepth = $("encode-archival12").checked ? "12-bit" : `${$("encode-bitdepth").value}-bit`;
-    const rate = mode === "vod" ? `CRF ${$("encode-crf").value}` : `${$("encode-bitrate").value} kbps CBR`;
+    const rate = qualityRateText();
     const cont = ($("opt-container").value || "mkv").toUpperCase();
     const range =
       $("range-mode").value === "seconds"
@@ -1059,12 +1114,17 @@
     if (!payload.output_path) {
       return "Indica una ruta de salida en «Guardar Como».";
     }
-    if (payload.mode === "live") {
-      const br = Number(payload.bitrate);
-      if (!Number.isFinite(br) || br < 200 || br > 100000) {
-        return "El Bitrate Promedio debe estar entre 200 y 100000 kbps.";
+    const rc = payload.rate_control || (payload.mode === "live" ? "cbr" : "crf");
+    const inRange = (v) => Number.isFinite(Number(v)) && Number(v) >= 200 && Number(v) <= 100000;
+    if (rc === "cbr" || rc === "vbr") {
+      if (!inRange(payload.bitrate)) {
+        return "El bitrate debe estar entre 200 y 100000 kbps.";
       }
-    } else {
+    }
+    if (rc === "capped_crf" && !inRange(payload.max_bitrate)) {
+      return "El tope de bitrate debe estar entre 200 y 100000 kbps.";
+    }
+    if (rc === "crf" || rc === "capped_crf") {
       const crf = Number(payload.crf);
       if (!Number.isFinite(crf) || crf < 1 || crf > 70) {
         return "El valor CRF debe estar entre 1 y 70.";
@@ -1267,11 +1327,14 @@
     return Math.max(0, Math.round(Number(val) || 0)).toLocaleString("en-US");
   }
 
+  /** `42.5 % • Frame 100 / 240 • 35.9 fps (1.2x) • 00:03 • ETA 00:04` (phase shown in the stage chip). */
   function formatLiveProgressLine(st) {
     const pct = Number(st.percent ?? st.progress ?? 0);
     const curr = Number(st.current_frame || 0);
     const total = Number(st.total_frames || 0);
     const fps = Number(st.fps || 0);
+    const srcFps = Number(st.source_fps || 0);
+    const speedRaw = st.speed_x != null ? Number(st.speed_x) : srcFps > 0 && fps > 0 ? fps / srcFps : 0;
     const elapsed = Number(st.elapsed_sec || 0);
     const eta = st.eta_sec;
 
@@ -1280,11 +1343,11 @@
       parts.push(`Frame ${formatInt(curr)} / ${formatInt(total)}`);
     }
     if (fps > 0) {
-      parts.push(`${fps.toFixed(1)} fps`);
+      parts.push(speedRaw > 0 ? `${fps.toFixed(1)} fps (${speedRaw.toFixed(1)}x)` : `${fps.toFixed(1)} fps`);
     }
-    parts.push(formatSec(elapsed));
+    parts.push(`Transcurrido ${formatSec(elapsed)}`);
     if (eta !== null && eta !== undefined && Number.isFinite(Number(eta))) {
-      parts.push(`Restante: ~${formatSec(eta)}`);
+      parts.push(`ETA ${formatSec(eta)}`);
     }
     return parts.join(" • ");
   }
@@ -1314,14 +1377,14 @@
       if (running && !st.indeterminate && (st.total_frames > 0 || pctVal > 0)) {
         $("job-elapsed-text").textContent = formatLiveProgressLine(st);
       } else if (running && st.elapsed_sec) {
-        $("job-elapsed-text").textContent = formatSec(st.elapsed_sec);
+        $("job-elapsed-text").textContent = `Transcurrido ${formatSec(st.elapsed_sec)}`;
       } else if (st.status === "completed" && st.elapsed_sec) {
-        $("job-elapsed-text").textContent = `100.0 % • ${formatSec(st.elapsed_sec)}`;
+        $("job-elapsed-text").textContent = `100.0 % • Transcurrido ${formatSec(st.elapsed_sec)}`;
       } else if (st.status === "cancelled" && st.elapsed_sec) {
-        $("job-elapsed-text").textContent = `Detenido (${pctVal.toFixed(1)} %) • ${formatSec(st.elapsed_sec)}`;
+        $("job-elapsed-text").textContent = `Detenido (${pctVal.toFixed(1)} %) • Transcurrido ${formatSec(st.elapsed_sec)}`;
       } else if (st.status === "failed") {
         $("job-elapsed-text").textContent = st.elapsed_sec
-          ? `Error • ${formatSec(st.elapsed_sec)}`
+          ? `Error • Transcurrido ${formatSec(st.elapsed_sec)}`
           : "Error";
       } else {
         $("job-elapsed-text").textContent = "";
@@ -1960,17 +2023,21 @@
         document.querySelectorAll(".engine-option").forEach((opt) => {
           opt.classList.toggle("active", opt.dataset.engine === selectedEngine());
         });
+        updateQualityPanel();
         updateSuggestedOutput();
         updateEncodeSummary();
       });
     });
 
     $("encode-mode").addEventListener("change", () => {
-      const isLive = $("encode-mode").value === "live";
-      $("vod-crf-group").classList.toggle("hidden", isLive);
-      $("live-bitrate-group").classList.toggle("hidden", !isLive);
-      $("encode-preset").value = isLive ? "9" : "6";
+      const m = qualityMode();
+      if (m === "capped_crf") {
+        $("encode-crf").value = "22";
+        $("encode-crf-val").textContent = "CRF 22";
+      }
+      $("encode-preset").value = m === "cbr" ? "9" : "6";
       $("encode-preset-val").textContent = `Preset ${$("encode-preset").value}`;
+      updateQualityPanel();
       updateEncodeSummary();
     });
 
@@ -1985,6 +2052,9 @@
 
     [
       "encode-bitrate",
+      "encode-maxbitrate",
+      "encode-two-pass",
+      "encode-roi-strength",
       "encode-bitdepth",
       "encode-archival12",
       "output-path",
@@ -2120,6 +2190,7 @@
   // ---------- Init ----------
   async function init() {
     bindEvents();
+    updateQualityPanel();
     updateEncodeSummary();
     await Promise.all([
       loadModelsCatalog(),

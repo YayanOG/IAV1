@@ -35,6 +35,7 @@ from .base import BasePerceptualAnalyzer, FrameAnalysis, SceneType
 from .hdr_norm import (
     _get_perceptual_luts_numpy,
     build_perceptual_input_channels_batch_torch,
+    build_perceptual_input_channels_uniform_torch,
     color_info_lut_row,
     normalize_luma_hdr_aware,
 )
@@ -58,6 +59,7 @@ SCENE_LABELS: Tuple[SceneType, ...] = (
 
 _CUDA_DLL_HANDLES: List[Any] = []
 _CUDA_DLLS_PREPARED: bool = False
+_ORT_SESSION_CACHE: Dict[Tuple[str, str], Tuple[Any, str, str, List[str], bool, bool, str]] = {}
 
 
 def _ensure_cuda_dlls_loaded() -> Optional[str]:
@@ -163,10 +165,16 @@ def _fill_perceptual_channels_inplace(
         max_code = (1 << bd) - 1
         if bd == 8 and luma_raw.dtype == np.uint8:
             idx = luma_raw
+            perc = lut_perc[row][idx]
+            nits_log = lut_nits_log[row][idx]
+        elif bd == 10 and luma_raw.dtype == np.uint8:
+            # Exact FFmpeg yuv420p -> yuv420p10le shift (y10 = y8 << 2)
+            perc = lut_perc[row][0::4][luma_raw]
+            nits_log = lut_nits_log[row][0::4][luma_raw]
         else:
             idx = np.clip(luma_raw, 0, max_code)
-        perc = lut_perc[row][idx]
-        nits_log = lut_nits_log[row][idx]
+            perc = lut_perc[row][idx]
+            nits_log = lut_nits_log[row][idx]
         out_chw[0] = perc
         out_chw[3] = nits_log
     else:
@@ -488,6 +496,9 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
         self._ort_is_cuda: bool = False
         self._ort_dynamic_batch: bool = True
         self._gpu_prev_perceptual: Any = None
+        self._pinned_y_buf: Any = None
+        self._gpu_y_buf: Any = None
+        self._gpu_ch_buf: Any = None
         self._torch_model: Any = None
         self._torch_device: str = "cpu"
         self._numpy_model: Optional[NumpyPerceptualNet] = None
@@ -512,6 +523,21 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
             suffix = self.resolved_model_path.suffix.lower()
             if suffix == ".onnx" and _onnxruntime_available():
                 try:
+                    dev_key = "cpu" if self.requested_device == "cpu" else "cuda"
+                    cache_key = (str(self.resolved_model_path.resolve()), dev_key)
+                    cached_ort = _ORT_SESSION_CACHE.get(cache_key)
+                    if cached_ort is not None:
+                        (
+                            self._ort_session,
+                            self._ort_input_name,
+                            self.backend_name,
+                            self._ort_output_names,
+                            self._ort_is_cuda,
+                            self._ort_dynamic_batch,
+                            self.accelerator_label,
+                        ) = cached_ort
+                        return
+
                     if self.requested_device in {"auto", "cuda"}:
                         _ensure_cuda_dlls_loaded()
 
@@ -560,6 +586,16 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
                         self.accelerator_label = f"CUDA RTX ({gpu_name})"
                     else:
                         self.accelerator_label = "CPU (CPUExecutionProvider)"
+
+                    _ORT_SESSION_CACHE[cache_key] = (
+                        self._ort_session,
+                        self._ort_input_name,
+                        self.backend_name,
+                        list(self._ort_output_names),
+                        self._ort_is_cuda,
+                        self._ort_dynamic_batch,
+                        self.accelerator_label,
+                    )
                     return
                 except Exception:
                     self._ort_session = None
@@ -694,30 +730,75 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
         expected_cols = (orig_w + self.config.block_size - 1) // self.config.block_size
         bd = int(color_info.bit_depth)
 
-        # Ultra-fast CUDA path: upload raw uint8/uint16 luma batch (4 MB/frame),
-        # build 4-channel perceptual features on GPU via exact LUT, run ORT via CUDA I/O Binding.
+        # Ultra-fast CUDA path: stage raw uint8/uint16 luma batch into reusable pinned
+        # memory, build 4-channel perceptual features in-place on GPU via exact LUT,
+        # and run ORT directly via CUDA I/O Binding with zero host roundtrip.
         all_int = all(np.issubdtype(a.dtype, np.integer) for a in luma_list)
         if self._ort_is_cuda and all_int and bd in (8, 10, 12) and _torch_cuda_available():
             import torch  # type: ignore[import-not-found]
 
-            stacked_raw = np.stack(luma_list, axis=0)
-            # 10-bit (0..1023) and 12-bit (0..4095) fit cleanly in signed int16 -> zero-copy & 2x less PCIe traffic
-            if stacked_raw.dtype == np.uint16 and bd <= 12:
-                y_cpu = torch.from_numpy(stacked_raw.view(np.int16))
-            elif stacked_raw.dtype == np.uint16:
-                y_cpu = torch.from_numpy(stacked_raw.astype(np.int32, copy=False))
+            first_dtype = luma_list[0].dtype
+            if first_dtype == np.uint16 and bd <= 12:
+                stage_np_dtype: Any = np.int16
+                stage_torch_dtype = torch.int16
+            elif first_dtype == np.uint16:
+                stage_np_dtype = np.int32
+                stage_torch_dtype = torch.int32
+            elif first_dtype == np.uint8:
+                stage_np_dtype = np.uint8
+                stage_torch_dtype = torch.uint8
             else:
-                y_cpu = torch.from_numpy(stacked_raw)
-            y_gpu = y_cpu.to(device="cuda", non_blocking=True)
+                stage_np_dtype = np.int32
+                stage_torch_dtype = torch.int32
 
-            hdr_kind = 1 if color_info.is_pq else (2 if color_info.is_hlg else 0)
-            full_flag = 1 if color_info.is_full_range else 0
-            hdr_kinds = torch.full((n,), hdr_kind, dtype=torch.long, device="cuda")
-            full_flags = torch.full((n,), full_flag, dtype=torch.long, device="cuda")
+            # Reuse pinned CPU & GPU staging buffers across batches of the same resolution
+            buf_shape = (n, orig_h, orig_w)
+            if (
+                self._pinned_y_buf is None
+                or self._pinned_y_buf.dtype != stage_torch_dtype
+                or self._pinned_y_buf.shape[1:] != (orig_h, orig_w)
+                or self._pinned_y_buf.shape[0] < n
+            ):
+                try:
+                    self._pinned_y_buf = torch.empty(
+                        buf_shape, dtype=stage_torch_dtype, pin_memory=True
+                    )
+                except Exception:
+                    self._pinned_y_buf = torch.empty(buf_shape, dtype=stage_torch_dtype)
+            y_cpu = self._pinned_y_buf[:n]
+            y_cpu_np = y_cpu.numpy()
+            for i, arr in enumerate(luma_list):
+                if arr.dtype == np.uint16 and stage_np_dtype is np.int16:
+                    y_cpu_np[i] = arr.view(np.int16)
+                else:
+                    y_cpu_np[i] = arr
 
-            channels_gpu = build_perceptual_input_channels_batch_torch(
-                y_gpu, hdr_kinds, full_flags, bit_depth=bd
-            ).contiguous()
+            if (
+                self._gpu_y_buf is None
+                or self._gpu_y_buf.dtype != stage_torch_dtype
+                or self._gpu_y_buf.shape[1:] != (orig_h, orig_w)
+                or self._gpu_y_buf.shape[0] < n
+            ):
+                self._gpu_y_buf = torch.empty(buf_shape, dtype=stage_torch_dtype, device="cuda")
+            y_gpu = self._gpu_y_buf[:n]
+            y_gpu.copy_(y_cpu, non_blocking=True)
+
+            if (
+                self._gpu_ch_buf is None
+                or self._gpu_ch_buf.shape[1:] != (4, orig_h, orig_w)
+                or self._gpu_ch_buf.shape[0] < n
+            ):
+                self._gpu_ch_buf = torch.empty((n, 4, orig_h, orig_w), dtype=torch.float32, device="cuda")
+
+            lut_row = color_info_lut_row(color_info)
+            is_8to10 = (first_dtype == np.uint8 and bd == 10)
+            channels_gpu = build_perceptual_input_channels_uniform_torch(
+                y_gpu,
+                lut_row=lut_row,
+                bit_depth=bd,
+                out=self._gpu_ch_buf[:n],
+                input_8bit_to_10bit=is_8to10,
+            )
 
             # Compute per-frame motion MAD on GPU
             perc_gpu = channels_gpu[:, 0]  # (B, H, W)
@@ -735,7 +816,8 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
                 else:
                     mad0 = 0.0
                 motion_mads = [mad0] + [float(v) for v in diffs.cpu().tolist()]
-            self._gpu_prev_perceptual = perc_gpu[-1].detach()
+            # Must clone because _gpu_ch_buf is reused on the next batch
+            self._gpu_prev_perceptual = perc_gpu[-1].detach().clone()
 
             torch.cuda.current_stream().synchronize()
             delta_out, scene_logits = self._run_ort_cuda_iobinding(channels_gpu)

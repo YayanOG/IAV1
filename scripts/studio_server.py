@@ -587,6 +587,14 @@ def build_encode_command(
     if mode not in {"vod", "live"}:
         raise ValueError(f"Modo inválido: {mode}")
 
+    rate_control = str(params.get("rate_control") or "").strip().lower()
+    if rate_control and rate_control not in {"auto", "capped_crf", "crf", "vbr", "cbr"}:
+        raise ValueError(f"rate_control inválido: {rate_control}")
+    if rate_control == "cbr":
+        mode = "live"
+    elif rate_control in {"capped_crf", "crf", "vbr"}:
+        mode = "vod"
+
     engine = str(params.get("engine") or "iav1_neural").lower()
     if engine not in {"iav1_neural", "iav1_auto", "iav1_heuristic", "svt_standard"}:
         raise ValueError(f"Motor inválido: {engine}")
@@ -613,6 +621,9 @@ def build_encode_command(
         device,
     ]
 
+    if rate_control and rate_control != "auto":
+        cmd.extend(["--rate-control", rate_control])
+
     preset = params.get("preset")
     if preset is not None and str(preset) != "":
         preset_int = int(preset)
@@ -620,13 +631,45 @@ def build_encode_command(
             raise ValueError(f"preset fuera de rango (-1..13): {preset_int}")
         cmd.extend(["--preset", str(preset_int)])
 
-    if mode == "vod":
+    effective_rc = rate_control if rate_control in {"capped_crf", "crf", "vbr", "cbr"} else (
+        "cbr" if mode == "live" else "crf"
+    )
+    if effective_rc == "capped_crf":
         crf = params.get("crf")
         if crf is not None and str(crf) != "":
             crf_int = int(crf)
             if not (1 <= crf_int <= 70):
                 raise ValueError(f"crf fuera de rango (1..70): {crf_int}")
             cmd.extend(["--crf", str(crf_int)])
+        mbr = params.get("max_bitrate")
+        if mbr is None or str(mbr) == "":
+            mbr = params.get("bitrate")
+        if mbr is not None and str(mbr) != "":
+            mbr_int = int(mbr)
+            if not (200 <= mbr_int <= 100000):
+                raise ValueError(f"bitrate máximo fuera de rango (200..100000 kbps): {mbr_int}")
+            cmd.extend(["--max-bitrate", str(mbr_int)])
+    elif effective_rc == "crf":
+        crf = params.get("crf")
+        if crf is not None and str(crf) != "":
+            crf_int = int(crf)
+            if not (1 <= crf_int <= 70):
+                raise ValueError(f"crf fuera de rango (1..70): {crf_int}")
+            cmd.extend(["--crf", str(crf_int)])
+    elif effective_rc == "vbr":
+        bitrate = params.get("bitrate")
+        if bitrate is not None and str(bitrate) != "":
+            bitrate_int = int(bitrate)
+            if not (200 <= bitrate_int <= 100000):
+                raise ValueError(f"bitrate fuera de rango (200..100000 kbps): {bitrate_int}")
+            cmd.extend(["--bitrate", str(bitrate_int)])
+        passes_raw = params.get("passes")
+        if passes_raw is not None and str(passes_raw) != "":
+            passes_int = int(passes_raw)
+            if passes_int not in {1, 2}:
+                raise ValueError(f"passes inválido (1 o 2): {passes_int}")
+            if passes_int == 2:
+                cmd.extend(["--passes", "2"])
     else:
         bitrate = params.get("bitrate")
         if bitrate is not None and str(bitrate) != "":
@@ -634,6 +677,12 @@ def build_encode_command(
             if not (200 <= bitrate_int <= 100000):
                 raise ValueError(f"bitrate fuera de rango (200..100000 kbps): {bitrate_int}")
             cmd.extend(["--bitrate", str(bitrate_int)])
+
+    roi_strength = str(params.get("roi_strength") or "").strip().lower().rstrip("%")
+    if roi_strength:
+        if roi_strength not in {"auto", "100", "75", "50"}:
+            raise ValueError(f"roi_strength inválido: {roi_strength}")
+        cmd.extend(["--roi-strength", roi_strength])
 
     hwaccel = str(params.get("hwaccel") or "").strip().lower()
     if hwaccel:
@@ -1723,6 +1772,8 @@ class StudioJobManager:
             "current_frame": 0,
             "total_frames": 0,
             "fps": 0.0,
+            "speed_x": None,
+            "source_fps": None,
             "eta_sec": None,
             "indeterminate": False,
             "elapsed_sec": 0.0,
@@ -2044,6 +2095,8 @@ class StudioJobManager:
         curr = int(prog.get("current_frame", 0) or 0)
         total = int(prog.get("total_frames", 0) or 0)
         fps = float(prog.get("fps", 0.0) or 0.0)
+        speed_x = prog.get("speed_x")
+        source_fps = prog.get("source_fps")
         eta = prog.get("eta_sec")
         stage = str(prog.get("stage") or self._state.get("stage") or "Codificando IAV1")
         accel = prog.get("accelerator")
@@ -2056,6 +2109,12 @@ class StudioJobManager:
             self._state["current_frame"] = curr
             self._state["total_frames"] = total
             self._state["fps"] = round(fps, 1)
+            if source_fps is not None and float(source_fps) > 0:
+                self._state["source_fps"] = round(float(source_fps), 3)
+            if speed_x is not None:
+                self._state["speed_x"] = round(float(speed_x), 2)
+            elif fps > 0 and self._state.get("source_fps"):
+                self._state["speed_x"] = round(fps / float(self._state["source_fps"]), 2)
             self._state["eta_sec"] = round(float(eta), 1) if eta is not None else None
             self._state["indeterminate"] = False
             if accel:

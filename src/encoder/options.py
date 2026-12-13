@@ -213,6 +213,10 @@ class EncodeOptions:
 
     # Video / SVT-AV1
     hwaccel: str = "auto"  # auto | cuda | cpu
+    rate_control: str = "auto"  # auto | capped_crf | crf | vbr | cbr
+    max_bitrate_kbps: Optional[int] = None  # MBR cap for Capped CRF
+    passes: int = 1  # 1 | 2 (2-pass supported for VBR)
+    roi_strength: str = "auto"  # auto | 100 | 75 | 50
     fps_mode: str = "same"  # same | 23.976 | 24 | 25 | 29.97 | 30 | 50 | 59.94 | 60
     fps_pacing: str = "cfr"  # cfr | vfr
     color_range: str = "auto"  # auto | limited | full
@@ -281,6 +285,26 @@ class EncodeOptions:
         if hwaccel_val not in ("auto", "cuda", "cpu"):
             hwaccel_val = "auto"
 
+        rc_val = str(data.get("rate_control") or "auto").strip().lower()
+        if rc_val not in ("auto", "capped_crf", "crf", "vbr", "cbr"):
+            rc_val = "auto"
+
+        mbr_raw = data.get("max_bitrate_kbps")
+        mbr_val: Optional[int] = None
+        if mbr_raw not in (None, "", 0, "0"):
+            mbr_int = int(mbr_raw)
+            if not (200 <= mbr_int <= 100000):
+                raise ValueError(f"max_bitrate_kbps fuera de rango (200..100000): {mbr_int}")
+            mbr_val = mbr_int
+
+        passes_val = int(data.get("passes", 1) or 1)
+        if passes_val not in (1, 2):
+            passes_val = 1
+
+        roi_str_val = str(data.get("roi_strength") or "auto").strip().lower().rstrip("%")
+        if roi_str_val not in ("auto", "100", "75", "50"):
+            roi_str_val = "auto"
+
         return cls(
             container=str(data.get("container") or "mkv").strip().lower(),
             web_optimized=bool(data.get("web_optimized", False)),
@@ -308,6 +332,10 @@ class EncodeOptions:
             colorspace=str(data.get("colorspace") or "off").strip().lower(),
             grayscale=bool(data.get("grayscale", False)),
             hwaccel=hwaccel_val,
+            rate_control=rc_val,
+            max_bitrate_kbps=mbr_val,
+            passes=passes_val,
+            roi_strength=roi_str_val,
             fps_mode=str(data.get("fps_mode") or "same").strip().lower(),
             fps_pacing=str(data.get("fps_pacing") or "cfr").strip().lower(),
             color_range=str(data.get("color_range") or "auto").strip().lower(),

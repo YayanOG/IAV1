@@ -671,6 +671,13 @@ a:focus-visible {
   color: var(--text-1);
 }
 
+.field-hint {
+  display: block;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-2);
+}
+
 .form-row-two {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1349,19 +1356,26 @@ input[type="range"] {
 .progress-meta {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   font-size: 12px;
-  min-width: 360px;
+  min-width: 420px;
   justify-content: flex-end;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
 
+.stage-chip,
 #job-stage-text {
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--bg-2);
+  border: 1px solid var(--border-strong);
   color: var(--text-0);
   font-weight: 600;
+  font-size: 11.5px;
 }
 
+.telemetry,
 #job-elapsed-text {
   color: var(--accent);
   font-family: var(--mono);

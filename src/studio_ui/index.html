@@ -525,14 +525,17 @@
               <div class="field-group">
                 <label class="field-label" for="encode-mode">Control de Calidad</label>
                 <select id="encode-mode" class="input-control">
-                  <option value="vod" selected>Calidad constante (RF / CRF — VOD)</option>
-                  <option value="live">Bitrate promedio (kbps — Live/CBR)</option>
+                  <option value="capped_crf">Tope Inteligente de Bitrate (Capped CRF) — Recomendado con kbps</option>
+                  <option value="crf" selected>Calidad Constante Pura (CRF)</option>
+                  <option value="vbr">Bitrate Promedio Exacto (VBR)</option>
+                  <option value="cbr">Streaming en Vivo (CBR)</option>
                 </select>
+                <small id="quality-mode-hint" class="field-hint">Calidad estable sin techo de bitrate: el tamaño depende del contenido.</small>
               </div>
 
               <div id="vod-crf-group" class="field-group">
                 <div class="slider-header">
-                  <label class="field-label" for="encode-crf">Calidad Constante (RF / CRF)</label>
+                  <label id="encode-crf-label" class="field-label" for="encode-crf">Calidad Constante (CRF)</label>
                   <span id="encode-crf-val" class="value-badge">CRF 24</span>
                 </div>
                 <input id="encode-crf" type="range" min="1" max="70" step="1" value="24">
@@ -543,9 +546,35 @@
                 </div>
               </div>
 
+              <div id="capped-bitrate-group" class="field-group hidden">
+                <label class="field-label" for="encode-maxbitrate">Tope de Bitrate (kbps)</label>
+                <input id="encode-maxbitrate" class="input-control" type="number" min="200" max="100000" step="1" value="3000">
+                <small class="field-hint">Escenas fáciles gastan menos; la acción intensa sube hasta este techo sin excederlo.</small>
+              </div>
+
               <div id="live-bitrate-group" class="field-group hidden">
-                <label class="field-label" for="encode-bitrate">Bitrate Promedio (kbps)</label>
+                <label id="encode-bitrate-label" class="field-label" for="encode-bitrate">Bitrate Promedio (kbps)</label>
                 <input id="encode-bitrate" class="input-control" type="number" min="200" max="100000" step="1" value="6000">
+                <small id="encode-bitrate-hint" class="field-hint">Tamaño de archivo predecible alrededor de este bitrate medio.</small>
+              </div>
+
+              <div id="vbr-passes-group" class="field-group hidden">
+                <label class="checkbox-label" for="encode-two-pass">
+                  <input id="encode-two-pass" type="checkbox">
+                  <span>2 Pasadas (tamaño exacto)</span>
+                </label>
+                <small class="field-hint">Analiza el video entero antes de codificar; tarda aproximadamente el doble.</small>
+              </div>
+
+              <div id="roi-strength-group" class="field-group">
+                <label class="field-label" for="encode-roi-strength">Intensidad IA (Delta-QP)</label>
+                <select id="encode-roi-strength" class="input-control">
+                  <option value="auto" selected>Automático</option>
+                  <option value="100">100% — Máxima protección</option>
+                  <option value="75">75%</option>
+                  <option value="50">50%</option>
+                </select>
+                <small id="roi-strength-hint" class="field-hint">Automático atenúa la IA bajo 1500 kbps para que logos estáticos no roben bits al movimiento.</small>
               </div>
 
               <div class="field-group">
@@ -1034,9 +1063,9 @@
 
       <div class="progress-row">
         <progress id="job-progress" class="studio-progress" max="100" value="0"></progress>
-        <div class="progress-meta">
-          <span id="job-stage-text">Listo</span>
-          <span id="job-elapsed-text" class="muted"></span>
+        <div class="progress-meta" aria-live="off">
+          <span id="job-stage-text" class="stage-chip">Listo</span>
+          <span id="job-elapsed-text" class="telemetry"></span>
         </div>
       </div>
     </footer>

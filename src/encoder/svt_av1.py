@@ -77,8 +77,74 @@ class EncodeOverrides:
     crf: Optional[int] = None
     preset: Optional[int] = None
     target_bitrate_kbps: Optional[int] = None
+    max_bitrate_kbps: Optional[int] = None
+    rate_control: Optional[str] = None  # None/"auto" | "capped_crf" | "crf" | "vbr" | "cbr"
+    passes: int = 1
     use_psy_tuning: bool = True
     use_roi_map: bool = True
+
+
+def resolve_effective_rate_control(
+    profile: EncodingProfile,
+    overrides: Optional[EncodeOverrides] = None,
+    encode_options: Optional[EncodeOptions] = None,
+) -> Tuple[str, Optional[int], int]:
+    """Resolve effective ``(rc_name, effective_bitrate_kbps, passes)``.
+
+    ``rc_name`` is one of ``"capped_crf"``, ``"crf"``, ``"vbr"``, ``"cbr"``.
+    """
+    ov = overrides or EncodeOverrides()
+    enc = profile.encoder
+
+    req_rc = (ov.rate_control or "").strip().lower()
+    if (not req_rc or req_rc == "auto") and encode_options is not None:
+        opt_rc = (encode_options.rate_control or "").strip().lower()
+        if opt_rc and opt_rc != "auto":
+            req_rc = opt_rc
+
+    mbr = (
+        ov.max_bitrate_kbps
+        if ov.max_bitrate_kbps is not None
+        else (
+            encode_options.max_bitrate_kbps
+            if encode_options is not None and encode_options.max_bitrate_kbps is not None
+            else enc.max_bitrate_kbps
+        )
+    )
+    tbr = ov.target_bitrate_kbps if ov.target_bitrate_kbps is not None else enc.target_bitrate_kbps
+
+    if req_rc not in {"capped_crf", "crf", "vbr", "cbr"}:
+        if ov.max_bitrate_kbps is not None or (
+            encode_options is not None and encode_options.max_bitrate_kbps is not None
+        ):
+            req_rc = "capped_crf"
+        elif ov.crf is not None:
+            req_rc = "crf"
+        elif enc.rc_mode == 2:
+            req_rc = "cbr"
+        elif enc.rc_mode == 1:
+            req_rc = "vbr"
+        elif ov.target_bitrate_kbps is not None and enc.rc_mode == 0:
+            # Bitrate specified under VOD profile -> default to Capped CRF (Tope Inteligente)
+            req_rc = "capped_crf"
+        else:
+            req_rc = "crf"
+
+    req_passes = ov.passes if ov.passes in (1, 2) else 1
+    if req_passes == 1 and encode_options is not None and encode_options.passes == 2:
+        req_passes = 2
+    eff_passes = 2 if (req_rc == "vbr" and req_passes == 2) else 1
+
+    if req_rc == "capped_crf":
+        eff_br = mbr or tbr or 3000
+    elif req_rc == "vbr":
+        eff_br = tbr or mbr or 3000
+    elif req_rc == "cbr":
+        eff_br = tbr or 6000
+    else:
+        eff_br = None
+
+    return req_rc, eff_br, eff_passes
 
 
 def _color_flags_for_svt(
@@ -113,17 +179,19 @@ def _color_flags_for_svt(
 
 def build_svt_av1_command(
     svt_binary: Path | str,
-    output_ivf: Path | str,
+    output_ivf: Optional[Path | str],
     stream_info: VideoStreamInfo,
     pixel_plan: PixelPipelinePlan,
     profile: EncodingProfile,
     capabilities: EncoderCapabilities,
     overrides: Optional[EncodeOverrides] = None,
-    roi_map_path: Optional[Path] = None,
+    roi_map_path: Optional[Path | str] = None,
     hdr10plus_json_path: Optional[Path] = None,
     dovi_rpu_path: Optional[Path] = None,
     input_source: str = "stdin",
     encode_options: Optional[EncodeOptions] = None,
+    pass_number: Optional[int] = None,
+    stats_file: Optional[Path] = None,
 ) -> Tuple[List[str], List[str]]:
     """Construct the ``SvtAv1EncApp`` command line using dynamically detected capabilities.
 
@@ -136,33 +204,76 @@ def build_svt_av1_command(
 
     preset = ov.preset if ov.preset is not None else enc.preset
     crf = ov.crf if ov.crf is not None else enc.crf
-    tbr = ov.target_bitrate_kbps if ov.target_bitrate_kbps is not None else enc.target_bitrate_kbps
+    rc_name, eff_bitrate, _ = resolve_effective_rate_control(
+        profile=profile,
+        overrides=ov,
+        encode_options=encode_options,
+    )
 
     cmd: List[str] = [
         str(svt_binary),
         "-i",
         str(input_source),
-        "-b",
-        str(output_ivf),
-        "--preset",
-        str(preset),
-        "--input-depth",
-        str(pixel_plan.target_bit_depth),
-        "--keyint",
-        str(enc.keyint),
     ]
+    # Pass 1 of 2-pass VBR writes only --stats (no output bitstream required)
+    if pass_number != 1 and output_ivf is not None:
+        cmd.extend(["-b", str(output_ivf)])
 
-    # Rate control: CRF vs CBR/VBR (e.g. Live mode)
+    cmd.extend(
+        [
+            "--preset",
+            str(preset),
+            "--input-depth",
+            str(pixel_plan.target_bit_depth),
+            "--keyint",
+            str(enc.keyint),
+        ]
+    )
+
+    extra_pairs: List[Tuple[str, str]] = (
+        parse_extra_svt_options(encode_options.extra_options)
+        if (encode_options is not None and encode_options.extra_options)
+        else []
+    )
+    extra_flag_names = {flag for flag, _ in extra_pairs}
+
+    # Saturate all logical CPU cores unless user explicitly sets --lp in extra_options
+    if capabilities.supports("--lp") and "--lp" not in extra_flag_names:
+        cmd.extend(["--lp", "0"])
+
+    # Rate control: Capped CRF | Pure CRF | VBR (1-pass / 2-pass) | Live CBR
     active_rc_mode = 0
-    if crf is not None and (ov.crf is not None or enc.rc_mode == 0):
-        cmd.extend(["--rc", "0", "--crf", str(crf)])
+    if rc_name == "capped_crf":
+        active_rc_mode = 0
+        base_crf = ov.crf if ov.crf is not None else 22
+        mbr_kbps = eff_bitrate or 3000
+        cmd.extend(["--rc", "0", "--crf", str(base_crf)])
+        if capabilities.supports("--mbr"):
+            cmd.extend(["--mbr", str(mbr_kbps)])
+        else:
+            warnings.append("Installed SvtAv1EncApp does not support --mbr (Capped CRF).")
+    elif rc_name == "crf":
+        active_rc_mode = 0
+        use_crf = crf if crf is not None else 26
+        cmd.extend(["--rc", "0", "--crf", str(use_crf)])
+    elif rc_name == "vbr":
+        active_rc_mode = 1
+        bitrate = eff_bitrate or 3000
+        cmd.extend(["--rc", "1", "--tbr", str(bitrate)])
+        if pass_number in (1, 2):
+            if capabilities.supports("--pass"):
+                cmd.extend(["--pass", str(pass_number)])
+            else:
+                warnings.append("Installed SvtAv1EncApp does not support --pass multi-pass VBR.")
+            if stats_file is not None and capabilities.supports("--stats"):
+                cmd.extend(["--stats", str(stats_file)])
     else:
-        rc_mode = enc.rc_mode if enc.rc_mode in (1, 2) else 2
-        active_rc_mode = rc_mode
-        bitrate = tbr or 6000
-        cmd.extend(["--rc", str(rc_mode), "--tbr", str(bitrate)])
+        # Live streaming CBR (--rc 2)
+        active_rc_mode = 2
+        bitrate = eff_bitrate or 6000
+        cmd.extend(["--rc", "2", "--tbr", str(bitrate)])
         # SVT-AV1 requires low-delay prediction structure (--pred-struct 1) for CBR (--rc 2)
-        if rc_mode == 2 and capabilities.supports("--pred-struct"):
+        if capabilities.supports("--pred-struct"):
             cmd.extend(["--pred-struct", "1"])
         if enc.undershoot_pct is not None and capabilities.supports("--undershoot-pct"):
             cmd.extend(["--undershoot-pct", str(enc.undershoot_pct)])
@@ -176,7 +287,14 @@ def build_svt_av1_command(
         cmd.extend(["--aq-mode", str(enc.aq_mode)])
 
     if capabilities.supports("--lookahead"):
-        cmd.extend(["--lookahead", str(enc.lookahead)])
+        if rc_name == "vbr":
+            # Wide lookahead for VBR (42 max recommended by SVT-AV1 in 2-pass, 60 in 1-pass)
+            lookahead_val = 42 if pass_number in (1, 2) else max(enc.lookahead, 60)
+        elif rc_name == "capped_crf":
+            lookahead_val = max(enc.lookahead, 40)
+        else:
+            lookahead_val = enc.lookahead
+        cmd.extend(["--lookahead", str(lookahead_val)])
 
     # Quantization matrices
     if capabilities.supports("--enable-qm"):
@@ -191,6 +309,9 @@ def build_svt_av1_command(
     explicit_tune = resolve_tune_int(encode_options.tune) if encode_options else None
     if ov.use_psy_tuning:
         desired_tune = explicit_tune if explicit_tune is not None else enc.tune
+        # SVT-AV1-PSYEX --tune 3 (Subjective SSIM) only supports --rc 0 (CRF/Capped CRF)
+        if active_rc_mode in (1, 2) and desired_tune == 3:
+            desired_tune = 0
         if capabilities.supports_tune(desired_tune):
             cmd.extend(["--tune", str(desired_tune)])
         elif capabilities.supports("--tune"):
@@ -216,10 +337,11 @@ def build_svt_av1_command(
         if enc.luminance_qp_bias > 0 and capabilities.supports("--luminance-qp-bias"):
             cmd.extend(["--luminance-qp-bias", str(enc.luminance_qp_bias)])
     elif explicit_tune is not None:
-        if capabilities.supports_tune(explicit_tune):
-            cmd.extend(["--tune", str(explicit_tune)])
+        safe_tune = 0 if (active_rc_mode in (1, 2) and explicit_tune == 3) else explicit_tune
+        if capabilities.supports_tune(safe_tune):
+            cmd.extend(["--tune", str(safe_tune)])
         elif capabilities.supports("--tune"):
-            fallback_tune = min(explicit_tune, capabilities.max_tune)
+            fallback_tune = min(safe_tune, capabilities.max_tune)
             cmd.extend(["--tune", str(fallback_tune)])
 
     # Additional HandBrake-style SVT-AV1 encoder options
@@ -232,8 +354,8 @@ def build_svt_av1_command(
         if encode_options.encoder_level and encode_options.encoder_level != "auto":
             if capabilities.supports("--level"):
                 cmd.extend(["--level", str(encode_options.encoder_level)])
-        if encode_options.extra_options:
-            for flag, val in parse_extra_svt_options(encode_options.extra_options):
+        if extra_pairs:
+            for flag, val in extra_pairs:
                 if capabilities.supports(flag):
                     cmd.extend([flag, val])
                 else:
@@ -284,19 +406,29 @@ def build_ffmpeg_decode_y4m_command(
     pixel_plan: PixelPipelinePlan,
     vf_chain: Optional[Sequence[str]] = None,
 ) -> List[str]:
-    """Build FFmpeg command decoding ``input_path`` to a YUV4MPEG2 stream on stdout."""
+    """Build multithreaded FFmpeg command decoding ``input_path`` to YUV4MPEG2 on stdout."""
     cmd: List[str] = [
         str(ffmpeg_binary),
         "-v",
         "error",
+        "-threads",
+        "0",
         "-i",
         str(input_path),
         "-map",
         "0:v:0",
     ]
-    active_vf = list(vf_chain) if vf_chain is not None else list(pixel_plan.ffmpeg_vf_chain)
+    raw_vf = list(vf_chain) if vf_chain is not None else list(pixel_plan.ffmpeg_vf_chain)
+    # Omit redundant pure `format=<target_pix_fmt>` filtergraph when no real filters are active:
+    # `-pix_fmt <target_pix_fmt>` performs the exact same bit-exact conversion with lower overhead.
+    redundant_fmt = f"format={pixel_plan.target_pix_fmt}"
+    if len(raw_vf) == 1 and raw_vf[0].strip() == redundant_fmt:
+        active_vf: List[str] = []
+    else:
+        active_vf = raw_vf
+
     if active_vf:
-        cmd.extend(["-vf", ",".join(active_vf)])
+        cmd.extend(["-filter_threads", "0", "-vf", ",".join(active_vf)])
     cmd.extend(
         [
             "-pix_fmt",
@@ -693,8 +825,9 @@ def build_progress_payload(
     stage_elapsed_sec: Optional[float] = None,
     fps_override: Optional[float] = None,
     percent_override: Optional[float] = None,
+    source_fps: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Build a normalized live-progress dictionary with percent, frames, fps, elapsed, and ETA."""
+    """Build a normalized live-progress dictionary with percent, frames, fps, speed_x, elapsed, and ETA."""
     total = max(1, int(total_frames))
     curr = max(0, min(int(current_frame), total))
     elapsed = max(0.0, float(elapsed_sec))
@@ -718,7 +851,11 @@ def build_progress_payload(
     elif fps > 0.05:
         eta_sec = max(0.0, (total - curr) / fps)
 
-    return {
+    speed_x: Optional[float] = None
+    if source_fps is not None and source_fps > 0.0 and fps > 0.0:
+        speed_x = round(fps / float(source_fps), 2)
+
+    payload: Dict[str, Any] = {
         "stage": stage,
         "percent": round(pct, 1),
         "current_frame": curr,
@@ -727,3 +864,8 @@ def build_progress_payload(
         "elapsed_sec": round(elapsed, 1),
         "eta_sec": round(eta_sec, 1) if eta_sec is not None else None,
     }
+    if speed_x is not None:
+        payload["speed_x"] = speed_x
+    if source_fps is not None and source_fps > 0.0:
+        payload["source_fps"] = round(float(source_fps), 3)
+    return payload

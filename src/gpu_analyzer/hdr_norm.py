@@ -306,3 +306,80 @@ def build_perceptual_input_channels_batch_torch(
     )
 
     return torch.stack([perceptual, grad_mag, lap, nits_log], dim=1)
+
+
+def build_perceptual_input_channels_uniform_torch(
+    y_batch: Any,
+    lut_row: int,
+    bit_depth: int = 10,
+    out: Any = None,
+    input_8bit_to_10bit: bool = False,
+) -> Any:
+    """Zero-stack GPU/CPU batch builder for uniform colorimetry streams ``(B, 4, H, W)``.
+
+    Writes directly into a single contiguous ``(B, 4, H, W)`` float32 buffer using
+    ``int32`` LUT indexing (half the memory bandwidth of ``int64``) and in-place
+    gradient/Laplacian kernels while maintaining exact ``max_diff = 0`` parity with
+    ``build_perceptual_input_channels_batch_torch``.
+
+    When ``input_8bit_to_10bit=True`` (for 8-bit sources upgraded to 10-bit via
+    FFmpeg's exact ``y10 = y8 << 2``), indexes directly via a 256-entry slice
+    ``lut_10bit[row, 0::4]`` for bit-exact ``max_diff = 0`` parity at half PCIe bandwidth.
+    """
+    import torch  # type: ignore[import-not-found]
+
+    bd = int(bit_depth)
+    row = max(0, min(5, int(lut_row)))
+    dev = y_batch.device
+    cache_key = (str(dev), bd)
+    cached = _LUT_BITDEPTH_TORCH_CACHE.get(cache_key)
+    if cached is None:
+        lp_np, ln_np = _get_perceptual_luts_numpy(bd)
+        cached = (
+            torch.from_numpy(lp_np).to(device=dev, dtype=torch.float32),
+            torch.from_numpy(ln_np).to(device=dev, dtype=torch.float32),
+        )
+        _LUT_BITDEPTH_TORCH_CACHE[cache_key] = cached
+    lut_perc, lut_nits_log = cached
+
+    b, h, w = int(y_batch.shape[0]), int(y_batch.shape[1]), int(y_batch.shape[2])
+    if out is None or tuple(out.shape) != (b, 4, h, w) or out.device != dev or out.dtype != torch.float32:
+        out = torch.empty((b, 4, h, w), dtype=torch.float32, device=dev)
+
+    if input_8bit_to_10bit and bd == 10:
+        # Exact FFmpeg yuv420p -> yuv420p10le mapping: y10 = y8 << 2 (indices 0, 4, 8, ..., 1020)
+        y_flat = y_batch.to(dtype=torch.int32).clamp_(0, 255).reshape(-1)
+        lut_p_row = lut_perc[row, 0::4].contiguous()
+        lut_n_row = lut_nits_log[row, 0::4].contiguous()
+    else:
+        max_code = (1 << bd) - 1
+        y_flat = y_batch.to(dtype=torch.int32).clamp_(0, max_code).reshape(-1)
+        lut_p_row = lut_perc[row]
+        lut_n_row = lut_nits_log[row]
+
+    p = out[:, 0]
+    grad = out[:, 1]
+    lap = out[:, 2]
+    nits_log = out[:, 3]
+
+    torch.index_select(lut_p_row, 0, y_flat, out=p.reshape(-1))
+    torch.index_select(lut_n_row, 0, y_flat, out=nits_log.reshape(-1))
+
+    # Central-difference gradient magnitude directly in out[:, 1]
+    grad.zero_()
+    gx = 0.5 * (p[:, :, 2:] - p[:, :, :-2])
+    grad[:, :, 1:-1].copy_(gx).mul_(gx)
+    gy = 0.5 * (p[:, 2:, :] - p[:, :-2, :])
+    grad[:, 1:-1, :].addcmul_(gy, gy)
+    grad.sqrt_()
+
+    # Absolute 4-neighbor Laplacian directly in out[:, 2]
+    lap.zero_()
+    lap_inner = lap[:, 1:-1, 1:-1]
+    torch.add(p[:, :-2, 1:-1], p[:, 2:, 1:-1], out=lap_inner)
+    lap_inner.add_(p[:, 1:-1, :-2])
+    lap_inner.add_(p[:, 1:-1, 2:])
+    lap_inner.add_(p[:, 1:-1, 1:-1], alpha=-4.0)
+    lap_inner.abs_()
+
+    return out
