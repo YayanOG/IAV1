@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>IAV1 Trainer Studio — YayanOG</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- CABECERA AMOLED UNIFICADA -->
+    <header class="toolbar" role="banner">
+      <div class="toolbar-left">
+        <div class="brand" aria-label="IAV1 Trainer Studio">
+          <img class="brand-logo" src="/assets/iav1_logo.svg" alt="IAV1" width="34" height="34">
+          <div class="brand-text">
+            <strong>IAV1 Trainer Studio</strong>
+            <small>Oráculo AV1 10-bit · PyTorch CUDA AMP &amp; EMA · YayanOG</small>
+          </div>
+        </div>
+
+        <div class="toolbar-actions" role="group" aria-label="Controles de entrenamiento">
+          <button id="btn-start" class="tool-btn tool-btn-start" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor"/></svg>
+            <span>Iniciar / Reanudar</span>
+          </button>
+
+          <button id="btn-stop" class="tool-btn tool-btn-stop" type="button" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>
+            <span>Pausar y Guardar Seguro</span>
+          </button>
+
+          <span class="toolbar-sep" aria-hidden="true"></span>
+
+          <button id="btn-rescan" class="tool-btn" type="button" title="Reescanear custom_samples/ y marcar reconstrucción de caché">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36M21 3v6h-6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Reescanear Dataset</span>
+          </button>
+
+          <button id="btn-open-samples" class="tool-btn" type="button" title="Abrir carpeta custom_samples/">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+            <span>custom_samples/</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="toolbar-right">
+        <div id="status-pill" class="status-pill tone-idle" role="status" aria-live="polite">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-banner-text">PAUSADO / LISTO</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- FRANJA DE HARDWARE, DATASET Y MODELO ONNX -->
+    <section class="info-strip" aria-label="Resumen de entorno">
+      <div class="info-strip-left">
+        <span class="info-pill" id="gpu-pill">GPU: Detectando...</span>
+        <span class="info-pill info-pill-cyan" id="dataset-pill">custom_samples/: —</span>
+        <span class="info-pill" id="onnx-pill">ONNX: —</span>
+      </div>
+      <div class="info-strip-right">
+        <span id="elapsed-readout" class="mono-muted">00:00</span>
+      </div>
+    </section>
+
+    <!-- CONTENIDO PRINCIPAL -->
+    <main class="workspace">
+      <div class="workspace-inner">
+        <!-- TELEMETRÍA EN VIVO -->
+        <section class="kpi-grid" aria-label="Métricas de entrenamiento en vivo">
+          <article class="kpi-card">
+            <span class="kpi-label">Ronda / Época</span>
+            <strong class="kpi-value"><span id="val-round">0</span> <small class="kpi-sep">·</small> <span id="val-epoch">0</span></strong>
+            <span class="kpi-sub" id="val-patches-cache">Parches: — · Caché: —</span>
+          </article>
+
+          <article class="kpi-card">
+            <span class="kpi-label">Train Loss</span>
+            <strong class="kpi-value accent-cyan" id="val-train-loss">—</strong>
+            <span class="kpi-sub">LR: <span id="val-lr" class="tabular">—</span></span>
+          </article>
+
+          <article class="kpi-card">
+            <span class="kpi-label">Val Loss (EMA)</span>
+            <strong class="kpi-value accent-green" id="val-val-loss">—</strong>
+            <span class="kpi-sub">Acc escena: <span id="val-acc" class="tabular">—</span></span>
+          </article>
+
+          <article class="kpi-card">
+            <span class="kpi-label">Mejor Val Loss</span>
+            <strong class="kpi-value" id="val-best-loss">—</strong>
+            <span class="kpi-sub">Mean ΔQP: <span id="val-mean-dqp" class="tabular">—</span></span>
+          </article>
+
+          <article class="kpi-card">
+            <span class="kpi-label">GPU / VRAM Pico</span>
+            <strong class="kpi-value" id="val-vram">—</strong>
+            <span class="kpi-sub" id="val-gpu-short">Listo</span>
+          </article>
+
+          <article class="kpi-card">
+            <div class="kpi-header-row">
+              <span class="kpi-label">Early Stopping</span>
+              <span class="kpi-sub tabular" id="val-patience-text">0 / 48</span>
+            </div>
+            <progress id="patience-progress" class="trainer-progress" max="48" value="0" aria-label="Paciencia de Early Stopping"></progress>
+            <span class="kpi-sub" id="val-patience-hint">Épocas sin mejora significativa</span>
+          </article>
+        </section>
+
+        <!-- GRÁFICA DE PÉRDIDA + CONFIGURACIÓN -->
+        <section class="middle-grid">
+          <article class="card chart-card">
+            <div class="card-header-row">
+              <div>
+                <h2 class="card-title">Curva de Convergencia (Train vs Val EMA)</h2>
+                <small class="muted" id="chart-subtitle">Esperando épocas completadas...</small>
+              </div>
+              <div class="chart-legend" aria-label="Leyenda del gráfico">
+                <span class="legend-item"><i class="swatch swatch-train"></i>Train Loss</span>
+                <span class="legend-item"><i class="swatch swatch-val"></i>Val Loss (EMA)</span>
+                <span class="legend-item"><i class="swatch swatch-best"></i>Mejor Val</span>
+              </div>
+            </div>
+            <div class="chart-stage">
+              <svg id="loss-chart-svg" class="loss-chart" viewBox="0 0 680 230" role="img" aria-label="Gráfica de Train Loss y Val Loss EMA"></svg>
+            </div>
+          </article>
+
+          <article class="card config-card">
+            <div class="card-header-row">
+              <h2 class="card-title">Configuración del Entrenador</h2>
+              <button id="btn-open-models" class="btn-secondary btn-xs" type="button">Abrir models/</button>
+            </div>
+
+            <div class="config-grid">
+              <div class="field-group">
+                <label class="field-label" for="cfg-device">Dispositivo</label>
+                <select id="cfg-device" class="input-control">
+                  <option value="auto" selected>Auto (RTX CUDA / CPU)</option>
+                  <option value="cuda">CUDA (GPU NVIDIA)</option>
+                  <option value="cpu">CPU</option>
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="cfg-cache-gb">Límite Caché (GB)</label>
+                <input id="cfg-cache-gb" class="input-control" type="number" min="0.25" max="64" step="0.25" value="4.0">
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="cfg-epr">Épocas / Ronda</label>
+                <input id="cfg-epr" class="input-control" type="number" min="1" max="100" step="1" value="8">
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="cfg-batch">Batch Size</label>
+                <input id="cfg-batch" class="input-control" type="number" min="1" max="512" step="1" value="64">
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="cfg-epochs">Épocas (0 = ∞)</label>
+                <input id="cfg-epochs" class="input-control" type="number" min="0" max="100000" step="1" value="0">
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="cfg-early-stop">Early Stop (Rondas, 0=off)</label>
+                <input id="cfg-early-stop" class="input-control" type="number" min="0" max="100" step="1" value="6">
+              </div>
+            </div>
+
+            <div class="checkbox-row">
+              <label class="checkbox-label" for="cfg-rebuild">
+                <input id="cfg-rebuild" type="checkbox">
+                <span>Reconstruir caché (--rebuild-cache)</span>
+              </label>
+              <label class="checkbox-label checkbox-danger" for="cfg-reset">
+                <input id="cfg-reset" type="checkbox">
+                <span>Reiniciar IA desde cero</span>
+              </label>
+            </div>
+
+            <div id="dataset-warning" class="notice-banner hidden" role="status"></div>
+            <div id="error-banner" class="error-banner hidden" role="alert"></div>
+          </article>
+        </section>
+
+        <!-- CONSOLA EN VIVO -->
+        <section class="card console-card">
+          <div class="card-header-row">
+            <h2 class="card-title">Consola en Vivo (Oráculo AV1 + PyTorch CUDA)</h2>
+            <div class="inline-actions">
+              <label class="checkbox-label checkbox-sm" for="chk-autoscroll">
+                <input id="chk-autoscroll" type="checkbox" checked>
+                <span>Auto-scroll</span>
+              </label>
+              <button id="btn-copy-logs" class="btn-secondary btn-xs" type="button">Copiar logs</button>
+            </div>
+          </div>
+          <pre id="trainer-logs" class="log-pre">Inicializando IAV1 Trainer Studio...</pre>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- MODAL NATIVO: CONFIRMAR REINICIO DESDE CERO -->
+  <dialog id="dialog-confirm-reset" class="studio-dialog" closedby="any" aria-labelledby="reset-dialog-title">
+    <div class="dialog-header">
+      <h1 id="reset-dialog-title">Confirmar reinicio desde cero</h1>
+      <form method="dialog"><button class="btn-icon-del" type="submit" aria-label="Cerrar">✕</button></form>
+    </div>
+    <div class="dialog-body">
+      <p class="dialog-copy">
+        Esto eliminará el progreso acumulado en <code>models/checkpoints/last_checkpoint.pt</code> y las rondas de entrenamiento en caché para comenzar desde la Ronda 0.
+      </p>
+      <div class="dialog-footer">
+        <button id="btn-cancel-reset" class="btn-secondary" type="button">Cancelar</button>
+        <button id="btn-confirm-reset" class="tool-btn tool-btn-stop" type="button">Sí, reiniciar IA desde cero</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

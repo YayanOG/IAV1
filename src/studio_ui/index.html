@@ -20,40 +20,46 @@
         </div>
 
         <div class="toolbar-actions">
-          <button id="btn-open-video" class="tool-btn tool-btn-primary" type="button" title="Abrir archivo de video origen">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
-            <span>Abrir fuente</span>
-          </button>
+          <div class="toolbar-group" role="group" aria-label="Archivo y codificación">
+            <button id="btn-open-video" class="tool-btn tool-btn-primary" type="button" title="Abrir archivo de video origen">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+              <span>Abrir fuente</span>
+            </button>
 
-          <button id="btn-add-queue" class="tool-btn" type="button" disabled title="Agregar configuración actual a la cola">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-            <span>Agregar a la cola</span>
-          </button>
+            <button id="btn-start-encode" class="tool-btn tool-btn-start" type="button" disabled title="Iniciar codificación ahora">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor"/></svg>
+              <span>Iniciar Codificación</span>
+            </button>
 
-          <button id="btn-start-encode" class="tool-btn tool-btn-start" type="button" disabled title="Iniciar codificación ahora">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="6,4 20,12 6,20" fill="currentColor"/></svg>
-            <span>Iniciar Codificación</span>
-          </button>
+            <button id="btn-stop-job" class="tool-btn tool-btn-stop" type="button" disabled title="Detener proceso activo">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>
+              <span>Detener</span>
+            </button>
 
-          <button id="btn-stop-job" class="tool-btn tool-btn-stop" type="button" disabled title="Detener proceso activo">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></svg>
-            <span>Detener</span>
-          </button>
+            <button id="btn-add-queue" class="tool-btn" type="button" disabled title="Agregar configuración actual a la cola">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <span>Agregar a la cola</span>
+            </button>
+          </div>
 
-          <button id="btn-open-queue" class="tool-btn" type="button" title="Ver y gestionar cola de trabajos">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
-            <span>Cola (<span id="queue-count-badge">0</span>)</span>
-          </button>
+          <span class="toolbar-sep" aria-hidden="true"></span>
 
-          <button id="btn-open-preview" class="tool-btn" type="button" disabled title="Extraer 10 fotogramas de previsualización">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="10" r="1.5" fill="currentColor"/><path d="M21 15l-5-4-4 3-3-2-6 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
-            <span>Previsualizar</span>
-          </button>
+          <div class="toolbar-group" role="group" aria-label="Utilidades">
+            <button id="btn-open-queue" class="tool-btn" type="button" title="Ver y gestionar cola de trabajos">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+              <span>Cola (<span id="queue-count-badge">0</span>)</span>
+            </button>
 
-          <button id="btn-open-activity" class="tool-btn" type="button" title="Abrir Registro de Actividad CLI">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v12H4z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7 10l3 2-3 2M12 14h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span>Registro de Actividad</span>
-          </button>
+            <button id="btn-open-preview" class="tool-btn" type="button" disabled title="Extraer 10 fotogramas de previsualización">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="10" r="1.5" fill="currentColor"/><path d="M21 15l-5-4-4 3-3-2-6 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+              <span>Previsualizar</span>
+            </button>
+
+            <button id="btn-open-activity" class="tool-btn" type="button" title="Abrir Registro de Actividad CLI">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v12H4z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7 10l3 2-3 2M12 14h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <span>Registro de Actividad</span>
+            </button>
+          </div>
         </div>
       </div>
 
