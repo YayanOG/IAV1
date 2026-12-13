@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import gc
 import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -62,12 +64,111 @@ class EncodeResult:
     hwaccel_used: str = "cpu"
 
 
+_NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 NVDEC_COMPATIBLE_CODECS = frozenset({"h264", "hevc", "h265", "av1", "vp9"})
 NVDEC_INCOMPATIBLE_EXTENSIONS = frozenset({".y4m", ".yuv", ".y4m2"})
 OVERLAPPED_QUEUE_MAXSIZE = 16
 Y4M_QUEUE_MAXSIZE = 8
 ANALYSIS_BATCH_SIZE = 12
+STDIN_WRITE_CHUNK_BYTES = 65536
 _PIPELINE_SENTINEL = object()
+
+
+def _safe_queue_maxsize(requested: int, min_headroom: int = 4) -> int:
+    """Guarantee bounded queue capacity always exceeds GPU batch size headroom."""
+    return max(1, int(requested), int(min_headroom))
+
+
+def _start_stderr_drain_thread(
+    pipe: Any,
+    sink: "deque[str]",
+    name: str,
+    on_line: Optional[Callable[[str], None]] = None,
+) -> Optional[threading.Thread]:
+    """Continuously drain a subprocess stderr pipe to prevent Windows 4 KB buffer deadlocks."""
+    if pipe is None:
+        return None
+
+    def _runner() -> None:
+        try:
+            for line in iter_unbuffered_lines(pipe):
+                clean = line.strip()
+                if clean:
+                    sink.append(clean)
+                    if on_line is not None:
+                        try:
+                            on_line(clean)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_runner, name=name, daemon=True)
+    t.start()
+    return t
+
+
+def _write_all_cancellable(
+    stream: Any,
+    data: bytes,
+    cancel: threading.Event,
+    proc: Any = None,
+    slice_size: int = STDIN_WRITE_CHUNK_BYTES,
+) -> bool:
+    """Write ``data`` to a raw/buffered stdin pipe in cancellable slices handling partial writes."""
+    if stream is None:
+        cancel.set()
+        return False
+    view = memoryview(data)
+    total = len(view)
+    offset = 0
+    step = max(4096, int(slice_size))
+    while offset < total:
+        if cancel.is_set():
+            return False
+        if proc is not None:
+            try:
+                if proc.poll() is not None:
+                    cancel.set()
+                    return False
+            except Exception:
+                pass
+        end = min(offset + step, total)
+        sub = view[offset:end]
+        try:
+            written = stream.write(sub)
+        except (BrokenPipeError, OSError, ValueError):
+            cancel.set()
+            return False
+        if written is None:
+            # Some custom/mocked streams return None on full write
+            offset = end
+        elif written <= 0:
+            cancel.set()
+            return False
+        else:
+            offset += int(written)
+    return True
+
+
+def _release_gpu_memory_quietly() -> None:
+    """Free cached PyTorch CUDA memory before launching a separate NVDEC FFmpeg process."""
+    gc.collect()
+    try:
+        import sys
+
+        if "torch" in sys.modules:
+            import torch  # type: ignore[import-not-found]
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def should_use_nvdec(hwaccel: str, codec_name: str, input_path: Path | str) -> bool:
@@ -126,6 +227,8 @@ def open_ffmpeg_decoder_with_fallback(
 ) -> Tuple[Any, bytes, str]:
     """Start FFmpeg with NVDEC when requested, silently falling back to CPU on failure.
 
+    Attaches non-blocking stderr draining during the NVDEC probe so noisy GPU/CUDA
+    startup messages cannot fill the 4 KB Windows pipe buffer and stall ``first_read_fn``.
     Returns ``(proc, first_chunk, actual_hwaccel)`` where ``actual_hwaccel`` is
     ``"cuda"`` or ``"cpu"``.
     """
@@ -133,10 +236,24 @@ def open_ffmpeg_decoder_with_fallback(
         gpu_cmd = build_ffmpeg_nvdec_command(base_cmd, use_nvdec=True)
         proc_gpu: Any = None
         try:
-            proc_gpu = popen_fn(gpu_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            popen_kw: Dict[str, Any] = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+            if popen_fn is subprocess.Popen and _NO_WINDOW_FLAGS:
+                popen_kw["creationflags"] = _NO_WINDOW_FLAGS
+            proc_gpu = popen_fn(gpu_cmd, **popen_kw)
+            gpu_stderr_sink: deque[str] = deque(maxlen=200)
+            gpu_stderr_thread = _start_stderr_drain_thread(
+                getattr(proc_gpu, "stderr", None),
+                gpu_stderr_sink,
+                name="iav1-ffmpeg-nvdec-stderr",
+            )
             if proc_gpu.stdout is not None:
                 first_chunk = first_read_fn(proc_gpu.stdout)
                 if first_chunk:
+                    try:
+                        proc_gpu._iav1_stderr_sink = gpu_stderr_sink
+                        proc_gpu._iav1_stderr_thread = gpu_stderr_thread
+                    except Exception:
+                        pass
                     return proc_gpu, first_chunk, "cuda"
         except Exception:
             pass
@@ -144,9 +261,49 @@ def open_ffmpeg_decoder_with_fallback(
             _terminate_process_quietly(proc_gpu)
 
     cpu_cmd = build_ffmpeg_nvdec_command(base_cmd, use_nvdec=False)
-    proc_cpu = popen_fn(cpu_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    popen_kw_cpu: Dict[str, Any] = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    if popen_fn is subprocess.Popen and _NO_WINDOW_FLAGS:
+        popen_kw_cpu["creationflags"] = _NO_WINDOW_FLAGS
+    proc_cpu = popen_fn(cpu_cmd, **popen_kw_cpu)
+    cpu_stderr_sink: deque[str] = deque(maxlen=200)
+    cpu_stderr_thread = _start_stderr_drain_thread(
+        getattr(proc_cpu, "stderr", None),
+        cpu_stderr_sink,
+        name="iav1-ffmpeg-cpu-stderr",
+    )
     first_chunk = first_read_fn(proc_cpu.stdout) if proc_cpu.stdout is not None else b""
+    try:
+        proc_cpu._iav1_stderr_sink = cpu_stderr_sink
+        proc_cpu._iav1_stderr_thread = cpu_stderr_thread
+    except Exception:
+        pass
     return proc_cpu, first_chunk, "cpu"
+
+
+def _collect_drained_stderr(proc: Any) -> str:
+    """Join lines collected by ``_start_stderr_drain_thread`` (or fall back to pipe read)."""
+    drain_thread = getattr(proc, "_iav1_stderr_thread", None)
+    if drain_thread is not None:
+        try:
+            drain_thread.join(timeout=2.0)
+        except Exception:
+            pass
+    sink = getattr(proc, "_iav1_stderr_sink", None)
+    if sink is not None:
+        return "\n".join(sink).strip()
+    pipe = getattr(proc, "stderr", None)
+    if pipe is not None:
+        try:
+            data = pipe.read()
+            return data.decode("utf-8", errors="replace").strip() if isinstance(data, bytes) else str(data).strip()
+        except Exception:
+            return ""
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+    return ""
 
 
 def run_overlapped_pipeline(
@@ -154,6 +311,7 @@ def run_overlapped_pipeline(
     consumer_fn: Callable[[Any, threading.Event], None],
     queue_maxsize: int = OVERLAPPED_QUEUE_MAXSIZE,
     cancel_event: Optional[threading.Event] = None,
+    on_cancel: Optional[Callable[[], None]] = None,
 ) -> bool:
     """Run a bounded producer-consumer pipeline with deadlock-free cancellation.
 
@@ -165,11 +323,21 @@ def run_overlapped_pipeline(
     work_q: queue.Queue[Any] = queue.Queue(maxsize=max(1, int(queue_maxsize)))
     errors: List[BaseException] = []
     err_lock = threading.Lock()
+    cancel_hook_fired = threading.Event()
+
+    def _trigger_cancel_hook() -> None:
+        if on_cancel is not None and not cancel_hook_fired.is_set():
+            cancel_hook_fired.set()
+            try:
+                on_cancel()
+            except Exception:
+                pass
 
     def _record_error(exc: BaseException) -> None:
         with err_lock:
             errors.append(exc)
         cancel.set()
+        _trigger_cancel_hook()
 
     def _drain_queue() -> None:
         while True:
@@ -222,6 +390,7 @@ def run_overlapped_pipeline(
         finally:
             if cancel.is_set():
                 _drain_queue()
+                _trigger_cancel_hook()
 
     t_prod = threading.Thread(target=_producer_wrapper, name="iav1-producer", daemon=True)
     t_cons = threading.Thread(target=_consumer_wrapper, name="iav1-consumer", daemon=True)
@@ -229,11 +398,20 @@ def run_overlapped_pipeline(
     t_cons.start()
 
     try:
-        t_prod.join()
-        t_cons.join()
+        while t_prod.is_alive() or t_cons.is_alive():
+            if cancel.is_set():
+                _drain_queue()
+                _trigger_cancel_hook()
+                t_prod.join(timeout=0.1)
+                t_cons.join(timeout=0.1)
+            else:
+                t_prod.join(timeout=0.1)
+                if not t_prod.is_alive():
+                    t_cons.join(timeout=0.1)
     except KeyboardInterrupt:
         cancel.set()
         _drain_queue()
+        _trigger_cancel_hook()
         t_prod.join(timeout=2.0)
         t_cons.join(timeout=2.0)
         raise
@@ -397,8 +575,9 @@ def _run_perceptual_analysis_pass(
         run_overlapped_pipeline(
             producer_fn=_produce_luma,
             consumer_fn=_consume_luma,
-            queue_maxsize=OVERLAPPED_QUEUE_MAXSIZE,
+            queue_maxsize=_safe_queue_maxsize(OVERLAPPED_QUEUE_MAXSIZE, ANALYSIS_BATCH_SIZE + 4),
             cancel_event=cancel_event,
+            on_cancel=lambda: _terminate_process_quietly(proc),
         )
         if batch_lumas and (cancel_event is None or not cancel_event.is_set()):
             _flush_batch()
@@ -408,17 +587,9 @@ def _run_perceptual_analysis_pass(
                 proc.stdout.close()
             except Exception:
                 pass
-        if proc.stderr:
-            try:
-                stderr_text = proc.stderr.read().decode("utf-8", errors="replace")
-            except Exception:
-                stderr_text = ""
-            try:
-                proc.stderr.close()
-            except Exception:
-                pass
         if proc.poll() is None:
             _terminate_process_quietly(proc)
+        stderr_text = _collect_drained_stderr(proc)
         rc = proc.wait()
 
     if rc != 0 and not analyses:
@@ -525,11 +696,15 @@ def encode_video(
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             bufsize=0,
+            creationflags=_NO_WINDOW_FLAGS,
         )
         stderr_lines: List[str] = []
         last_aom_emit = 0.0
         assert aom_proc.stderr is not None
         for line in iter_unbuffered_lines(aom_proc.stderr):
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process_quietly(aom_proc)
+                raise InterruptedError("Encoding cancelled by user.")
             stderr_lines.append(line)
             parsed = parse_ffmpeg_progress_line(line)
             if parsed is not None:
@@ -672,6 +847,11 @@ def encode_video(
                 t_pipeline_start=t_start,
                 progress_callback=progress_callback,
             )
+            if analyzer is None:
+                del active_analyzer
+                _release_gpu_memory_quietly()
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Encoding cancelled by user.")
             if analyses:
                 est_total_frames = max(est_total_frames, len(analyses))
                 roi_map_path = work_dir / "iav1_roi_map.txt"
@@ -749,12 +929,35 @@ def encode_video(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
+                creationflags=_NO_WINDOW_FLAGS,
             )
 
             prog_lock = threading.Lock()
-            prog_state = {"last_emit": 0.0, "last_frame": 0}
+            prog_state: Dict[str, Any] = {
+                "last_emit": 0.0,
+                "last_frame": 0,
+                "svt_encoding_seen": False,
+            }
+            pipe_cancel = threading.Event()
 
-            def _drain_svt_stream(pipe: Any, log_fh: Any) -> None:
+            def _abort_encode_pipes() -> None:
+                pipe_cancel.set()
+                if enc_proc.stdin is not None:
+                    try:
+                        enc_proc.stdin.close()
+                    except Exception:
+                        pass
+                if dec_proc.stdout is not None:
+                    try:
+                        dec_proc.stdout.close()
+                    except Exception:
+                        pass
+                if dec_proc.poll() is None:
+                    _terminate_process_quietly(dec_proc)
+                if cancel_event is not None and cancel_event.is_set() and enc_proc.poll() is None:
+                    _terminate_process_quietly(enc_proc)
+
+            def _drain_svt_stream(pipe: Any, log_fh: Any, is_stderr: bool = False) -> None:
                 if pipe is None:
                     return
                 try:
@@ -763,7 +966,17 @@ def encode_video(
                             log_fh.write((line + "\n").encode("utf-8", errors="replace"))
                         except Exception:
                             pass
+                        stripped = line.strip()
                         parsed = parse_svt_progress_line(line) or parse_ffmpeg_progress_line(line)
+                        if parsed is None:
+                            if stripped.lower().startswith("encoding"):
+                                with prog_lock:
+                                    prog_state["svt_encoding_seen"] = True
+                            elif stripped.isdigit():
+                                with prog_lock:
+                                    seen = bool(prog_state["svt_encoding_seen"])
+                                if seen:
+                                    parsed = {"current_frame": int(stripped), "total_frames": None}
                         if parsed is not None:
                             curr_f = int(parsed["current_frame"])
                             tot_f = int(parsed.get("total_frames") or est_total_frames)
@@ -773,7 +986,7 @@ def encode_video(
                             with prog_lock:
                                 if curr_f > prog_state["last_frame"]:
                                     prog_state["last_frame"] = curr_f
-                                if (now - prog_state["last_emit"]) >= 0.5 or curr_f >= tot_f:
+                                if (now - prog_state["last_emit"]) >= 0.35 or curr_f >= tot_f or (curr_f > 0 and prog_state["last_emit"] == 0.0):
                                     prog_state["last_emit"] = now
                                     should_emit = True
                             if should_emit:
@@ -787,21 +1000,27 @@ def encode_video(
                                         fps_override=parsed.get("fps"),
                                     )
                                 )
+                        elif is_stderr and ("Svt[error]" in stripped or "Error" in stripped):
+                            # Surface real SVT-AV1 errors immediately in logs/warnings
+                            warnings.append(stripped)
                 finally:
                     try:
                         pipe.close()
                     except Exception:
                         pass
+                    # If SVT-AV1 exited early before EOF on stdin, wake up decoder & consumer immediately
+                    if is_stderr and enc_proc.poll() is not None and not pipe_cancel.is_set():
+                        _abort_encode_pipes()
 
             t_svt_out = threading.Thread(
                 target=_drain_svt_stream,
-                args=(enc_proc.stdout, svt_out_fh),
+                args=(enc_proc.stdout, svt_out_fh, False),
                 name="iav1-svt-stdout",
                 daemon=True,
             )
             t_svt_err = threading.Thread(
                 target=_drain_svt_stream,
-                args=(enc_proc.stderr, svt_err_fh),
+                args=(enc_proc.stderr, svt_err_fh, True),
                 name="iav1-svt-stderr",
                 daemon=True,
             )
@@ -812,28 +1031,36 @@ def encode_video(
                 if first_y4m_chunk and not emit(first_y4m_chunk):
                     return
                 assert dec_proc.stdout is not None
-                while not cancel.is_set():
-                    chunk = dec_proc.stdout.read(y4m_chunk_size)
+                while not cancel.is_set() and not pipe_cancel.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancel.set()
+                        break
+                    if enc_proc.poll() is not None:
+                        cancel.set()
+                        break
+                    try:
+                        chunk = dec_proc.stdout.read(y4m_chunk_size)
+                    except (OSError, ValueError):
+                        break
                     if not chunk:
                         break
                     if not emit(chunk):
                         break
 
             def _consume_y4m(chunk: bytes, cancel: threading.Event) -> None:
-                if enc_proc.stdin is None:
+                if cancel_event is not None and cancel_event.is_set():
                     cancel.set()
                     return
-                try:
-                    enc_proc.stdin.write(chunk)
-                except BrokenPipeError:
-                    cancel.set()
+                if not _write_all_cancellable(enc_proc.stdin, chunk, cancel, proc=enc_proc):
+                    pipe_cancel.set()
 
             try:
                 run_overlapped_pipeline(
                     producer_fn=_produce_y4m,
                     consumer_fn=_consume_y4m,
-                    queue_maxsize=Y4M_QUEUE_MAXSIZE,
-                    cancel_event=cancel_event,
+                    queue_maxsize=_safe_queue_maxsize(Y4M_QUEUE_MAXSIZE, 8),
+                    cancel_event=pipe_cancel,
+                    on_cancel=_abort_encode_pipes,
                 )
             finally:
                 if enc_proc.stdin is not None:
@@ -847,20 +1074,24 @@ def encode_video(
                     except Exception:
                         pass
 
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_process_quietly(enc_proc)
+                _terminate_process_quietly(dec_proc)
+                t_svt_out.join(timeout=2.0)
+                t_svt_err.join(timeout=2.0)
+                raise InterruptedError("Encoding cancelled by user.")
+
             enc_rc = enc_proc.wait()
             t_svt_out.join(timeout=2.0)
             t_svt_err.join(timeout=2.0)
-            dec_stderr = dec_proc.stderr.read() if dec_proc.stderr else b""
-            if dec_proc.stderr:
-                dec_proc.stderr.close()
             if dec_proc.poll() is None:
                 _terminate_process_quietly(dec_proc)
+            dec_msg = _collect_drained_stderr(dec_proc)
             dec_rc = dec_proc.wait()
 
         enc_stderr = svt_stderr_log.read_bytes() if svt_stderr_log.exists() else b""
         if enc_rc != 0 or not encoded_ivf.exists() or encoded_ivf.stat().st_size == 0:
             err_msg = enc_stderr.decode("utf-8", errors="replace").strip()
-            dec_msg = dec_stderr.decode("utf-8", errors="replace").strip()
             raise RuntimeError(
                 f"SvtAv1EncApp failed (rc={enc_rc}, dec_rc={dec_rc}):\n"
                 f"SVT stderr: {err_msg}\nFFmpeg stderr: {dec_msg}"
@@ -904,6 +1135,7 @@ def encode_video(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                creationflags=_NO_WINDOW_FLAGS,
             )
             if mux_proc.returncode != 0:
                 raise RuntimeError(f"FFmpeg muxing failed: {mux_proc.stderr.strip()}")

@@ -631,9 +631,24 @@ def build_encode_command(
         bitrate = params.get("bitrate")
         if bitrate is not None and str(bitrate) != "":
             bitrate_int = int(bitrate)
-            if bitrate_int <= 0:
-                raise ValueError("bitrate debe ser positivo.")
+            if not (200 <= bitrate_int <= 100000):
+                raise ValueError(f"bitrate fuera de rango (200..100000 kbps): {bitrate_int}")
             cmd.extend(["--bitrate", str(bitrate_int)])
+
+    hwaccel = str(params.get("hwaccel") or "").strip().lower()
+    if hwaccel:
+        if hwaccel not in {"auto", "cuda", "cpu"}:
+            raise ValueError(f"hwaccel inválido: {hwaccel}")
+        cmd.extend(["--hwaccel", hwaccel])
+
+    range_mode = str(params.get("range_mode") or "full").strip().lower()
+    if range_mode in {"seconds", "chapters"}:
+        r_start = float(params.get("range_start", 0.0))
+        r_end = float(params.get("range_end", 0.0))
+        if r_start < 0:
+            raise ValueError("El segundo inicial del rango no puede ser negativo.")
+        if r_end <= r_start:
+            raise ValueError("El segundo final del rango debe ser mayor que el inicial.")
 
     if params.get("archival_12bit"):
         cmd.append("--archival-12bit")
@@ -1237,8 +1252,11 @@ def trim_clip_range(
     end_sec: float,
     clips_dir: Path = DEFAULT_CLIPS_DIR,
     ffmpeg_exe: Path = DEFAULT_FFMPEG_EXE,
+    proc_callback: Optional[Any] = None,
 ) -> Path:
-    """Trim a time slice [start_sec, end_sec] into a temporary clip for quick testing."""
+    """Trim an exact time slice [start_sec, end_sec] into a temporary lossless clip preserving audio/subs."""
+    if start_sec < 0:
+        raise ValueError("El segundo inicial debe ser >= 0.")
     if end_sec <= start_sec:
         raise ValueError("El segundo final debe ser mayor que el inicial.")
     if not ffmpeg_exe.is_file():
@@ -1248,6 +1266,31 @@ def trim_clip_range(
     duration = round(end_sec - start_sec, 3)
     tag = uuid.uuid4().hex[:8]
 
+    def _run_cancellable(cmd: List[str]) -> Tuple[int, str]:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=_NO_WINDOW_FLAGS,
+        )
+        if callable(proc_callback):
+            proc_callback(proc)
+        try:
+            _, err = proc.communicate()
+            return int(proc.returncode or 0), err or ""
+        finally:
+            if callable(proc_callback):
+                proc_callback(None)
+
+    # Two-stage hybrid seek: fast coarse input seek (>5s) + frame/audio-accurate output seek
+    coarse_seek = max(0.0, start_sec - 5.0) if start_sec > 5.0 else 0.0
+    fine_seek = start_sec - coarse_seek
+    pre_input_args = ["-ss", f"{coarse_seek:.3f}"] if coarse_seek > 0.0 else []
+    post_input_args = ["-ss", f"{fine_seek:.3f}", "-t", f"{duration:.3f}"]
+
     if input_path.suffix.lower() == ".y4m":
         out_path = clips_dir / f"{input_path.stem}_slice_{tag}.y4m"
         cmd = [
@@ -1255,68 +1298,83 @@ def trim_clip_range(
             "-y",
             "-v",
             "error",
-            "-ss",
-            f"{start_sec:.3f}",
-            "-t",
-            f"{duration:.3f}",
+            *pre_input_args,
             "-i",
             str(input_path),
+            *post_input_args,
             "-f",
             "yuv4mpegpipe",
             str(out_path),
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if res.returncode != 0 or not out_path.is_file():
-            raise RuntimeError(f"Error recortando Y4M: {res.stderr.strip()}")
+        rc, err = _run_cancellable(cmd)
+        if rc != 0 or not out_path.is_file():
+            raise RuntimeError(f"Error recortando Y4M: {err.strip()}")
         return out_path
 
-    ext = input_path.suffix.lower() if input_path.suffix.lower() in {".mkv", ".mp4", ".mov"} else ".mkv"
-    out_path = clips_dir / f"{input_path.stem}_slice_{tag}{ext}"
-    cmd_copy = [
+    # Frame-accurate lossless FFV1 slice preserving exact duration, bit depth, colorimetry, and audio/sub passthrough
+    out_mkv = clips_dir / f"{input_path.stem}_slice_{tag}.mkv"
+    cmd_exact = [
         str(ffmpeg_exe),
         "-y",
         "-v",
         "error",
-        "-ss",
-        f"{start_sec:.3f}",
-        "-t",
-        f"{duration:.3f}",
+        *pre_input_args,
         "-i",
         str(input_path),
+        *post_input_args,
         "-map",
         "0:v:0",
         "-map",
         "0:a?",
-        "-c",
+        "-map",
+        "0:s?",
+        "-c:v",
+        "ffv1",
+        "-level",
+        "3",
+        "-g",
+        "1",
+        "-c:a",
         "copy",
-        str(out_path),
+        "-c:s",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+        str(out_mkv),
     ]
-    res = subprocess.run(cmd_copy, capture_output=True, text=True, check=False)
-    if res.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0:
-        return out_path
+    rc, err = _run_cancellable(cmd_exact)
+    if rc == 0 and out_mkv.is_file() and out_mkv.stat().st_size > 0:
+        return out_mkv
 
-    # Fallback to lossless FFV1 MKV if stream copy fails
-    out_mkv = clips_dir / f"{input_path.stem}_slice_{tag}.mkv"
-    cmd_lossless = [
+    # Fallback without subtitle stream copy (e.g. mov_text in MP4 -> MKV incompatibilities)
+    cmd_fallback = [
         str(ffmpeg_exe),
         "-y",
         "-v",
         "error",
-        "-ss",
-        f"{start_sec:.3f}",
-        "-t",
-        f"{duration:.3f}",
+        *pre_input_args,
         "-i",
         str(input_path),
+        *post_input_args,
         "-map",
         "0:v:0",
+        "-map",
+        "0:a?",
         "-c:v",
         "ffv1",
+        "-level",
+        "3",
+        "-g",
+        "1",
+        "-c:a",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
         str(out_mkv),
     ]
-    res2 = subprocess.run(cmd_lossless, capture_output=True, text=True, check=False)
-    if res2.returncode != 0 or not out_mkv.is_file():
-        raise RuntimeError(f"Error recortando fragmento: {res2.stderr.strip()}")
+    rc2, err2 = _run_cancellable(cmd_fallback)
+    if rc2 != 0 or not out_mkv.is_file():
+        raise RuntimeError(f"Error recortando fragmento: {(err2 or err).strip()}")
     return out_mkv
 
 
@@ -1756,6 +1814,8 @@ class StudioJobManager:
         job_id = uuid.uuid4().hex[:8]
         with self._lock:
             self._cancel_requested = False
+            self._logged_accelerator = None
+            self._log_seq += 1
             self._state = {
                 "status": "running",
                 "job_id": job_id,
@@ -1772,6 +1832,8 @@ class StudioJobManager:
                 "started_at": time.time(),
                 "command": [],
                 "logs": [],
+                "log_count": self._log_seq,
+                "accelerator": None,
                 "result": None,
                 "error": None,
             }
@@ -1803,13 +1865,19 @@ class StudioJobManager:
 
         with self._lock:
             self._state["stage"] = f"Recortando fragmento ({start_sec:.1f}s → {end_sec:.1f}s)..."
-        self._append_log(f"[Studio] Recortando fragmento {start_sec:.1f}s a {end_sec:.1f}s con ffmpeg.exe...")
+        self._append_log(f"[Studio] Recortando fragmento exacto {start_sec:.1f}s a {end_sec:.1f}s con ffmpeg.exe...")
+
+        def _track_trim_proc(proc: Any) -> None:
+            with self._lock:
+                self._active_proc = proc
+
         trimmed = trim_clip_range(
             input_path=orig_path,
             start_sec=start_sec,
             end_sec=end_sec,
             clips_dir=self.clips_dir,
             ffmpeg_exe=self.ffmpeg_exe,
+            proc_callback=_track_trim_proc,
         )
         self._append_log(f"[Studio] Fragmento listo: {trimmed.name}")
         return trimmed, trimmed
@@ -1824,6 +1892,10 @@ class StudioJobManager:
 
             run_params = dict(payload)
             run_params["input_path"] = str(effective_input)
+            if trimmed_file is not None:
+                run_params["range_mode"] = "full"
+                run_params.pop("range_start", None)
+                run_params.pop("range_end", None)
             opts_dict = payload.get("options")
             if isinstance(opts_dict, dict) and opts_dict:
                 self.clips_dir.mkdir(parents=True, exist_ok=True)
@@ -1877,17 +1949,26 @@ class StudioJobManager:
                 raise RuntimeError("Ya hay un trabajo en ejecución. Detén el actual primero.")
             job_id = uuid.uuid4().hex[:8]
             self._cancel_requested = False
+            self._logged_accelerator = None
+            self._log_seq += 1
             self._state = {
                 "status": "running",
                 "job_id": job_id,
                 "job_type": "queue",
                 "stage": f"Iniciando cola ({len(pending)} trabajos)...",
-                "progress": 5,
+                "progress": 0.0,
+                "percent": 0.0,
+                "current_frame": 0,
+                "total_frames": 0,
+                "fps": 0.0,
+                "eta_sec": None,
                 "indeterminate": False,
                 "elapsed_sec": 0.0,
                 "started_at": time.time(),
                 "command": [],
                 "logs": [],
+                "log_count": self._log_seq,
+                "accelerator": None,
                 "result": None,
                 "error": None,
             }
@@ -1989,7 +2070,7 @@ class StudioJobManager:
     def _run_subprocess(self, cmd: List[str]) -> int:
         with self._lock:
             self._state["command"] = cmd
-        self._append_log("$ " + " ".join(cmd))
+        self._append_log("$ " + subprocess.list2cmdline(cmd))
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
@@ -2102,6 +2183,10 @@ class StudioJobManager:
             save_vid_dir = self.bench_videos_dir / f"studio_{job_id}"
             run_params = dict(payload)
             run_params["input_path"] = str(effective_input)
+            if trimmed_file is not None:
+                run_params["range_mode"] = "full"
+                run_params.pop("range_start", None)
+                run_params.pop("range_end", None)
             run_params["output_dir"] = str(run_out_dir)
             run_params["save_videos_dir"] = str(save_vid_dir)
 
@@ -2289,11 +2374,20 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _read_json_body(self) -> Dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        if length <= 0:
+        raw_len = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError("Encabezado Content-Length inválido.") from exc
+        if length < 0 or length > 4 * 1024 * 1024:
+            raise ValueError("Cuerpo de petición fuera de rango permitido.")
+        if length == 0:
             return {}
         raw = self.rfile.read(length)
-        return json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("El cuerpo JSON debe ser un objeto.")
+        return data
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -2411,7 +2505,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         path = parsed.path
         try:
             body = self._read_json_body()
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, ValueError) as exc:
             self._send_json({"error": f"JSON inválido: {exc}"}, status=HTTPStatus.BAD_REQUEST)
             return
 

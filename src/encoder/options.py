@@ -113,13 +113,16 @@ class AudioTrackOption:
         sr = int(sr_raw) if sr_raw not in (None, "", "auto", 0, "0") else None
         br_raw = data.get("bitrate_kbps")
         br = int(br_raw) if br_raw not in (None, "", 0, "0") else None
+        gain_val = max(-20.0, min(20.0, float(data.get("gain_db") or 0.0)))
+        if br is not None:
+            br = max(32, min(1536, br))
         return cls(
             source_index=max(0, int(data.get("source_index", 0))),
             codec=str(data.get("codec") or "copy").strip().lower(),
             bitrate_kbps=br,
             mixdown=str(data.get("mixdown") or "original").strip().lower(),
             sample_rate=sr,
-            gain_db=float(data.get("gain_db") or 0.0),
+            gain_db=gain_val,
             language=str(data.get("language") or "").strip(),
             title=str(data.get("title") or "").strip(),
         )
@@ -233,10 +236,13 @@ class EncodeOptions:
         if not data:
             return cls()
 
-        def _opt_int(val: Any) -> Optional[int]:
+        def _opt_dim(val: Any) -> Optional[int]:
             if val in (None, "", 0, "0"):
                 return None
-            return int(val)
+            iv = int(val)
+            if iv < 16 or iv > 16384:
+                raise ValueError(f"Dimensión fuera de rango (16..16384): {iv}")
+            return iv
 
         audio_raw = data.get("audio_tracks")
         audio_tracks = (
@@ -281,19 +287,19 @@ class EncodeOptions:
             preserve_metadata=bool(data.get("preserve_metadata", True)),
             hflip=bool(data.get("hflip", False)),
             rotate=rotate_val,
-            crop_top=max(0, int(data.get("crop_top", 0) or 0)),
-            crop_bottom=max(0, int(data.get("crop_bottom", 0) or 0)),
-            crop_left=max(0, int(data.get("crop_left", 0) or 0)),
-            crop_right=max(0, int(data.get("crop_right", 0) or 0)),
+            crop_top=max(0, min(4096, int(data.get("crop_top", 0) or 0))),
+            crop_bottom=max(0, min(4096, int(data.get("crop_bottom", 0) or 0))),
+            crop_left=max(0, min(4096, int(data.get("crop_left", 0) or 0))),
+            crop_right=max(0, min(4096, int(data.get("crop_right", 0) or 0))),
             resolution_limit=str(data.get("resolution_limit") or "none").strip().lower(),
-            scale_width=_opt_int(data.get("scale_width")),
-            scale_height=_opt_int(data.get("scale_height")),
+            scale_width=_opt_dim(data.get("scale_width")),
+            scale_height=_opt_dim(data.get("scale_height")),
             keep_aspect=bool(data.get("keep_aspect", True)),
             allow_upscale=bool(data.get("allow_upscale", False)),
-            pad_top=max(0, int(data.get("pad_top", 0) or 0)),
-            pad_bottom=max(0, int(data.get("pad_bottom", 0) or 0)),
-            pad_left=max(0, int(data.get("pad_left", 0) or 0)),
-            pad_right=max(0, int(data.get("pad_right", 0) or 0)),
+            pad_top=max(0, min(4096, int(data.get("pad_top", 0) or 0))),
+            pad_bottom=max(0, min(4096, int(data.get("pad_bottom", 0) or 0))),
+            pad_left=max(0, min(4096, int(data.get("pad_left", 0) or 0))),
+            pad_right=max(0, min(4096, int(data.get("pad_right", 0) or 0))),
             pad_color=pad_color,
             deinterlace=str(data.get("deinterlace") or "off").strip().lower(),
             denoise=str(data.get("denoise") or "off").strip().lower(),

@@ -153,10 +153,12 @@ def build_svt_av1_command(
     ]
 
     # Rate control: CRF vs CBR/VBR (e.g. Live mode)
+    active_rc_mode = 0
     if crf is not None and (ov.crf is not None or enc.rc_mode == 0):
         cmd.extend(["--rc", "0", "--crf", str(crf)])
     else:
         rc_mode = enc.rc_mode if enc.rc_mode in (1, 2) else 2
+        active_rc_mode = rc_mode
         bitrate = tbr or 6000
         cmd.extend(["--rc", str(rc_mode), "--tbr", str(bitrate)])
         # SVT-AV1 requires low-delay prediction structure (--pred-struct 1) for CBR (--rc 2)
@@ -166,6 +168,9 @@ def build_svt_av1_command(
             cmd.extend(["--undershoot-pct", str(enc.undershoot_pct)])
         if enc.overshoot_pct is not None and capabilities.supports("--overshoot-pct"):
             cmd.extend(["--overshoot-pct", str(enc.overshoot_pct)])
+
+    if capabilities.supports("--progress"):
+        cmd.extend(["--progress", "2"])
 
     if capabilities.supports("--aq-mode"):
         cmd.extend(["--aq-mode", str(enc.aq_mode)])
@@ -195,10 +200,11 @@ def build_svt_av1_command(
                 f"Binary does not support --tune {desired_tune}; fell back to --tune {fallback_tune}."
             )
 
-        if capabilities.supports("--variance-boost-strength"):
-            cmd.extend(["--variance-boost-strength", str(enc.variance_boost_strength)])
-        if capabilities.supports("--variance-boost-curve"):
-            cmd.extend(["--variance-boost-curve", str(enc.variance_boost_curve)])
+        if active_rc_mode != 2:
+            if capabilities.supports("--variance-boost-strength"):
+                cmd.extend(["--variance-boost-strength", str(enc.variance_boost_strength)])
+            if capabilities.supports("--variance-boost-curve"):
+                cmd.extend(["--variance-boost-curve", str(enc.variance_boost_curve)])
         if capabilities.supports("--psy-rd"):
             cmd.extend(["--psy-rd", f"{enc.psy_rd:.2f}"])
         if capabilities.supports("--sharpness"):
@@ -541,16 +547,22 @@ def build_libaom_12bit_command(
 # Unbuffered progress readers & parsers (Windows \r / \n safe)
 # ---------------------------------------------------------------------------
 
-_SVT_ENCODING_RE = re.compile(r"Encoding:\s*(\d+)(?:\s*/\s*(\d+))?", re.IGNORECASE)
+_SVT_ENCODING_FRAME_RE = re.compile(
+    r"Encoding\s+frame\s+(\d+)(?:\s*/\s*(\d+))?(?:.*?([\d.]+)\s*kbps)?(?:.*?([\d.]+)\s*fps)?",
+    re.IGNORECASE,
+)
+_SVT_ENCODING_RE = re.compile(r"Encoding:?\s+(\d+)(?:\s*/\s*(\d+))?", re.IGNORECASE)
+_BACKSPACE_RUN_RE = re.compile(r"\x08+")
 _FFMPEG_FRAME_RE = re.compile(r"\bframe=\s*(\d+)")
 _FFMPEG_FPS_RE = re.compile(r"\bfps=\s*([\d.]+)")
 _FFMPEG_OUT_TIME_US_RE = re.compile(r"\bout_time_(?:us|ms)=\s*(\d+)")
 
 
 def iter_unbuffered_lines(stream: Any, chunk_size: int = 256) -> Iterator[str]:
-    """Yield decoded text segments split on both ``\\r`` and ``\\n`` without line buffering.
+    """Yield decoded text segments split on ``\\r``, ``\\n``, and ``\\x08`` backspace runs.
 
-    Works safely on Windows subprocess pipes (binary or text) as well as ``io.BytesIO``/``io.StringIO``.
+    Works safely on Windows subprocess pipes (binary or text) as well as ``io.BytesIO``/``io.StringIO``,
+    including SVT-AV1 ``--progress 1`` backspace updates and ``--progress 2`` ``\\r`` updates.
     """
     if stream is None:
         return
@@ -567,6 +579,8 @@ def iter_unbuffered_lines(stream: Any, chunk_size: int = 256) -> Iterator[str]:
             text = chunk.decode("utf-8", errors="replace")
         else:
             text = str(chunk)
+        if "\x08" in text:
+            text = _BACKSPACE_RUN_RE.sub("\r", text)
         buf += text
         while True:
             idx_r = buf.find("\r")
@@ -591,7 +605,25 @@ def iter_unbuffered_lines(stream: Any, chunk_size: int = 256) -> Iterator[str]:
 
 
 def parse_svt_progress_line(line: str) -> Optional[Dict[str, Any]]:
-    """Parse an SVT-AV1 progress line (e.g. ``Encoding:   1245`` or ``Encoding: 120 / 240``)."""
+    """Parse an SVT-AV1 progress line across ``--progress 1``, ``--progress 2``, and legacy formats."""
+    m_frame = _SVT_ENCODING_FRAME_RE.search(line)
+    if m_frame:
+        info: Dict[str, Any] = {
+            "current_frame": int(m_frame.group(1)),
+            "total_frames": int(m_frame.group(2)) if m_frame.group(2) else None,
+        }
+        if m_frame.group(3):
+            try:
+                info["bitrate_kbps"] = float(m_frame.group(3))
+            except ValueError:
+                pass
+        if m_frame.group(4):
+            try:
+                info["fps"] = float(m_frame.group(4))
+            except ValueError:
+                pass
+        return info
+
     m = _SVT_ENCODING_RE.search(line)
     if not m:
         return None

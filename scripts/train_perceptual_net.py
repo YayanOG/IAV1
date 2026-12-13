@@ -713,7 +713,17 @@ def _init_training_state(
         print("[TRAIN] Reset requested: cleared previous checkpoint.", flush=True)
 
     if resume and not reset and checkpoint_path.is_file():
-        ckpt = torch.load(checkpoint_path, map_location=dev, weights_only=False)
+        try:
+            ckpt = torch.load(checkpoint_path, map_location=dev, weights_only=False)
+        except Exception as exc:
+            raise RuntimeError(
+                f"No se pudo cargar el checkpoint '{checkpoint_path}' (archivo dañado o incompatible): {exc}. "
+                "Usa --reset o restaura una copia de seguridad."
+            ) from exc
+        if not isinstance(ckpt, dict) or "model_state_dict" not in ckpt:
+            raise RuntimeError(
+                f"Checkpoint inválido en '{checkpoint_path}': falta 'model_state_dict'."
+            )
         net.load_state_dict(ckpt["model_state_dict"])
         if ckpt.get("ema_state_dict") is not None:
             ema_model.load_state_dict(ckpt["ema_state_dict"])
@@ -1063,24 +1073,46 @@ def train_pytorch(
             stopped_mid_epoch = False
 
             for batch in train_loader:
-                xb, yb_qp, yb_sc = _unpack_batch_to_device(batch, dev)
+                try:
+                    xb, yb_qp, yb_sc = _unpack_batch_to_device(batch, dev)
 
-                if augment:
-                    xb, yb_qp = _augment_batch_torch(xb, yb_qp, aug_rng)
+                    if augment:
+                        xb, yb_qp = _augment_batch_torch(xb, yb_qp, aug_rng)
 
-                optimizer.zero_grad(set_to_none=True)
-                with autocast_fn():
-                    pred_qp, pred_sc = net(xb)
-                    loss = _compute_oracle_perceptual_loss(xb, pred_qp, yb_qp, pred_sc, yb_sc, ce_fn)
+                    optimizer.zero_grad(set_to_none=True)
+                    with autocast_fn():
+                        pred_qp, pred_sc = net(xb)
+                        loss = _compute_oracle_perceptual_loss(xb, pred_qp, yb_qp, pred_sc, yb_sc, ce_fn)
 
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=GRAD_CLIP_MAX_NORM)
-                scaler.step(optimizer)
-                scaler.update()
+                    if not torch.isfinite(loss):
+                        print(
+                            f"[WARN] Pérdida no finita ({float(loss.item())}) en época {current_epoch}; "
+                            "omitiendo actualización de pesos/EMA en este lote.",
+                            flush=True,
+                        )
+                        optimizer.zero_grad(set_to_none=True)
+                        continue
 
-                _update_ema(ema_model, net, decay=EMA_DECAY)
-                batch_losses.append(float(loss.item()))
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(optimizer)
+                    torch.nn.utils.clip_grad_norm_(net.parameters(), max_norm=GRAD_CLIP_MAX_NORM)
+                    scaler.step(optimizer)
+                    scaler.update()
+
+                    _update_ema(ema_model, net, decay=EMA_DECAY)
+                    batch_losses.append(float(loss.item()))
+                except RuntimeError as exc:
+                    if use_cuda and "out of memory" in str(exc).lower():
+                        optimizer.zero_grad(set_to_none=True)
+                        torch.cuda.empty_cache()
+                        print(
+                            f"[ERROR][VRAM] Memoria GPU insuficiente con batch_size={batch_size}. "
+                            "Reduce Batch Size (ej. 32 o 16) e intenta de nuevo. "
+                            "Mejor modelo ONNX y último checkpoint preservados intactos.",
+                            flush=True,
+                        )
+                        raise
+                    raise
 
                 if stop_file is not None and stop_file.exists():
                     stopped_mid_epoch = True
@@ -1135,11 +1167,16 @@ def train_pytorch(
             if streaming_mode:
                 cache_gb_now = _dir_size_bytes(cache_dir or DEFAULT_PATCH_CACHE_DIR) / (1024.0 ** 3)
 
+            patience_suffix = (
+                f" | Patience: {epochs_without_improvement}/{patience_epochs}"
+                if early_stop_enabled
+                else ""
+            )
             print(
                 f"[ROUND {current_round} | PATCHES {n_patches_now} | CACHE {cache_gb_now:.2f} GB] "
                 f"[EPOCH {current_epoch}] Train: {train_loss:.4f} | Val(EMA): {val_loss:.4f} | "
                 f"Best: {best_val_loss:.4f} | Mean dQP: {mean_dqp:+.3f} | "
-                f"Acc: {val_acc:.1f}% | LR: {lr_now:.2e} | VRAM: {vram_mb:.0f} MB",
+                f"Acc: {val_acc:.1f}% | LR: {lr_now:.2e} | VRAM: {vram_mb:.0f} MB{patience_suffix}",
                 flush=True,
             )
 
@@ -1219,7 +1256,12 @@ def train_pytorch(
             if val_split is not None:
                 val_split.close()
             del train_loader, train_dataset
-            gc.collect()
+        gc.collect()
+        if use_cuda:
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
 
     return epoch_losses
 

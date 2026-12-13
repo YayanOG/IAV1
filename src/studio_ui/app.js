@@ -429,9 +429,9 @@
       $("source-pills").innerHTML = pills.join("");
 
       // Range limits
-      const maxSec = Math.max(1, Math.floor(info.duration_sec || 15));
+      const maxSec = Math.max(0.5, Math.ceil((info.duration_sec || 15) * 10) / 10);
       $("range-end").max = String(maxSec);
-      $("range-start").max = String(Math.max(0, maxSec - 1));
+      $("range-start").max = String(Math.max(0, Number((maxSec - 0.1).toFixed(1))));
       if (Number($("range-end").value) > maxSec) {
         $("range-end").value = String(Math.min(15, maxSec));
       }
@@ -480,6 +480,14 @@
       // Automatically fetch 10-frame preview in background
       loadPreviewFrames();
     } catch (err) {
+      const nameEl = $("source-filename");
+      if (state.source) {
+        nameEl.textContent = state.source.filename;
+        nameEl.classList.remove("placeholder");
+      } else {
+        nameEl.textContent = "Ningún video abierto — pulsa «Abrir fuente»";
+        nameEl.classList.add("placeholder");
+      }
       showToast(err.message, "error");
     }
   }
@@ -1047,14 +1055,40 @@
       .join("");
   }
 
+  function validateEncodePayload(payload) {
+    if (!payload.output_path) {
+      return "Indica una ruta de salida en «Guardar Como».";
+    }
+    if (payload.mode === "live") {
+      const br = Number(payload.bitrate);
+      if (!Number.isFinite(br) || br < 200 || br > 100000) {
+        return "El Bitrate Promedio debe estar entre 200 y 100000 kbps.";
+      }
+    } else {
+      const crf = Number(payload.crf);
+      if (!Number.isFinite(crf) || crf < 1 || crf > 70) {
+        return "El valor CRF debe estar entre 1 y 70.";
+      }
+    }
+    if (payload.range_mode === "seconds" || payload.range_mode === "chapters") {
+      const rs = Number(payload.range_start);
+      const re = Number(payload.range_end);
+      if (!Number.isFinite(rs) || rs < 0 || !Number.isFinite(re) || re <= rs) {
+        return "El rango en segundos es inválido (el fin debe ser mayor al inicio).";
+      }
+    }
+    return null;
+  }
+
   async function addCurrentToQueue() {
     if (!state.source) {
       showToast("Primero abre una fuente de video.", "error");
       return;
     }
     const payload = buildFullEncodePayload();
-    if (!payload.output_path) {
-      showToast("Indica una ruta en «Guardar Como».", "error");
+    const errMsg = validateEncodePayload(payload);
+    if (errMsg) {
+      showToast(errMsg, "error");
       return;
     }
     try {
@@ -1145,8 +1179,9 @@
       return;
     }
     const payload = buildFullEncodePayload();
-    if (!payload.output_path) {
-      showToast("Indica una ruta de salida en «Guardar Como».", "error");
+    const errMsg = validateEncodePayload(payload);
+    if (errMsg) {
+      showToast(errMsg, "error");
       return;
     }
 
@@ -1275,12 +1310,19 @@
       }
 
       $("job-stage-text").textContent = st.stage || "Listo";
+      prog.dataset.state = st.status || "idle";
       if (running && !st.indeterminate && (st.total_frames > 0 || pctVal > 0)) {
         $("job-elapsed-text").textContent = formatLiveProgressLine(st);
       } else if (running && st.elapsed_sec) {
         $("job-elapsed-text").textContent = formatSec(st.elapsed_sec);
-      } else if (st.status !== "idle" && st.elapsed_sec) {
+      } else if (st.status === "completed" && st.elapsed_sec) {
         $("job-elapsed-text").textContent = `100.0 % • ${formatSec(st.elapsed_sec)}`;
+      } else if (st.status === "cancelled" && st.elapsed_sec) {
+        $("job-elapsed-text").textContent = `Detenido (${pctVal.toFixed(1)} %) • ${formatSec(st.elapsed_sec)}`;
+      } else if (st.status === "failed") {
+        $("job-elapsed-text").textContent = st.elapsed_sec
+          ? `Error • ${formatSec(st.elapsed_sec)}`
+          : "Error";
       } else {
         $("job-elapsed-text").textContent = "";
       }
@@ -1672,14 +1714,22 @@
     // Queue modal actions
     $("btn-queue-start").addEventListener("click", startQueueProcessing);
     $("btn-queue-clear-done").addEventListener("click", async () => {
-      const res = await api("/api/queue/clear", "POST", { mode: "completed" });
-      state.queue = res.items || [];
-      renderQueue();
+      try {
+        const res = await api("/api/queue/clear", "POST", { mode: "completed" });
+        state.queue = res.items || [];
+        renderQueue();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
     });
     $("btn-queue-clear-all").addEventListener("click", async () => {
-      const res = await api("/api/queue/clear", "POST", { mode: "all" });
-      state.queue = res.items || [];
-      renderQueue();
+      try {
+        const res = await api("/api/queue/clear", "POST", { mode: "all" });
+        state.queue = res.items || [];
+        renderQueue();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
     });
     $("queue-table-body").addEventListener("click", async (e) => {
       const btn = e.target.closest("button[data-q-act]");

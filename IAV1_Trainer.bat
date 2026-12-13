@@ -12,5 +12,5 @@ if not exist "%PYTHONW%" (
     exit /b 1
 )
 
-start "IAV1 Trainer Studio" /D "%~dp0" "%PYTHONW%" "%~dp0scripts\trainer_gui.py" %*
+start "" /D "%~dp0" "%PYTHONW%" "%~dp0scripts\trainer_gui.py" --desktop %*
 endlocal
