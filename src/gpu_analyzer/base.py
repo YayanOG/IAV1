@@ -37,6 +37,8 @@ class FrameAnalysis:
     analysis_time_ms: float = 0.0
     backend: str = "cpu-numpy"
     metrics: Dict[str, float] = field(default_factory=dict)
+    delta_qp_float: Optional[np.ndarray] = None
+    sb_motion: Optional[np.ndarray] = None
 
     @property
     def grid_shape(self) -> Tuple[int, int]:

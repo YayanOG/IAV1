@@ -7,13 +7,14 @@ from pathlib import Path
 import re
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from src.color_hdr.inspector import ColorInfo, VideoStreamInfo
+from src.color_hdr.inspector import ColorInfo, HDRFormat, VideoStreamInfo
 from src.color_hdr.pixel_format import PixelPipelinePlan
 from src.profiles.loader import EncodingProfile
 
 from .capabilities import EncoderCapabilities
 from .options import (
     EncodeOptions,
+    build_video_filter_chain,
     parse_extra_svt_options,
     resolve_audio_codec,
     resolve_mixdown_channels,
@@ -147,6 +148,88 @@ def resolve_effective_rate_control(
     return req_rc, eff_br, eff_passes
 
 
+def resolve_effective_color_info(
+    color: ColorInfo,
+    encode_options: Optional[EncodeOptions] = None,
+    target_bit_depth: Optional[int] = None,
+) -> ColorInfo:
+    """Resolve effective ``ColorInfo`` synchronized across perceptual analysis, SVT-AV1, and muxing."""
+    eff = color
+    if encode_options is not None:
+        cr = str(encode_options.color_range or "auto").strip().lower()
+        if cr == "full":
+            eff = replace(eff, color_range="pc")
+        elif cr == "limited":
+            eff = replace(eff, color_range="tv")
+
+        cs = str(encode_options.colorspace or "off").strip().lower()
+        if cs == "bt709":
+            eff = replace(
+                eff,
+                color_primaries="bt709",
+                color_transfer="bt709",
+                color_matrix="bt709",
+                hdr_format=HDRFormat.SDR,
+            )
+        elif cs == "bt601":
+            eff = replace(
+                eff,
+                color_primaries="smpte170m",
+                color_transfer="smpte170m",
+                color_matrix="smpte170m",
+                hdr_format=HDRFormat.SDR,
+            )
+        elif cs == "bt2020nc":
+            if eff.is_pq or eff.is_hlg:
+                eff = replace(eff, color_primaries="bt2020", color_matrix="bt2020nc")
+            else:
+                bd_hint = int(target_bit_depth) if target_bit_depth is not None else eff.bit_depth
+                trc = "bt2020-12" if bd_hint >= 12 else "bt2020-10"
+                eff = replace(
+                    eff,
+                    color_primaries="bt2020",
+                    color_transfer=trc,
+                    color_matrix="bt2020nc",
+                )
+
+    if target_bit_depth is not None and eff.bit_depth != int(target_bit_depth):
+        eff = replace(eff, bit_depth=int(target_bit_depth))
+    return eff
+
+
+def _merge_duplicate_scale_filters(vf_chain: Sequence[str]) -> List[str]:
+    """Merge adjacent resize + bit-depth dither ``scale=`` filters to avoid duplicate swscale passes."""
+    items = [str(f).strip() for f in vf_chain if str(f).strip()]
+    if len(items) < 2:
+        return items
+    last = items[-1]
+    prev = items[-2]
+    if prev.startswith("scale=") and last.startswith("scale=flags="):
+        parts = [p.strip() for p in last.split(",") if p.strip()]
+        scale_part = parts[0]
+        trailing = parts[1:]
+        dither_match = re.search(r"sws_dither=([A-Za-z0-9_]+)", scale_part)
+        flags_match = re.search(r"flags=([^:,]+)", scale_part)
+        merged = prev
+        if flags_match:
+            extra_flags = flags_match.group(1)
+            prev_flags = re.search(r"flags=([^:,]+)", merged)
+            if prev_flags:
+                cur_tokens = prev_flags.group(1).split("+")
+                add_tokens = [t for t in extra_flags.split("+") if t and t not in cur_tokens]
+                if add_tokens:
+                    new_flags = "+".join(cur_tokens + add_tokens)
+                    merged = merged[: prev_flags.start(1)] + new_flags + merged[prev_flags.end(1) :]
+            else:
+                merged = f"{merged}:flags={extra_flags}"
+        if dither_match and "sws_dither=" not in merged:
+            merged = f"{merged}:sws_dither={dither_match.group(1)}"
+        out = items[:-2] + [merged]
+        out.extend(trailing)
+        return out
+    return items
+
+
 def _color_flags_for_svt(
     color: ColorInfo,
     capabilities: EncoderCapabilities,
@@ -210,6 +293,44 @@ def build_svt_av1_command(
         encode_options=encode_options,
     )
 
+    eff_w = max(2, int(stream_info.width))
+    eff_h = max(2, int(stream_info.height))
+    if encode_options is not None:
+        _, eff_w, eff_h = build_video_filter_chain(
+            options=encode_options,
+            source_width=eff_w,
+            source_height=eff_h,
+        )
+
+    eff_fps = float(stream_info.fps or 24.0)
+    if encode_options is not None:
+        fm = str(encode_options.fps_mode or "same").strip().lower()
+        if fm and fm != "same":
+            try:
+                parsed_fps = float(fm)
+                if parsed_fps > 0:
+                    eff_fps = parsed_fps
+            except ValueError:
+                pass
+        elif str(encode_options.deinterlace or "").endswith("_bob") and eff_fps > 0:
+            eff_fps *= 2.0
+
+    bpp: Optional[float] = None
+    if eff_bitrate is not None and eff_w > 0 and eff_h > 0 and eff_fps > 0:
+        bpp = (float(eff_bitrate) * 1000.0) / (float(eff_w) * float(eff_h) * float(eff_fps))
+
+    extra_pairs: List[Tuple[str, str]] = (
+        parse_extra_svt_options(encode_options.extra_options)
+        if (encode_options is not None and encode_options.extra_options)
+        else []
+    )
+    extra_flag_names = {flag for flag, _ in extra_pairs}
+
+    if enc.keyint == 240 and "--keyint" not in extra_flag_names:
+        eff_keyint = max(120, min(300, int(round(eff_fps * 10.0))))
+    else:
+        eff_keyint = enc.keyint
+
     cmd: List[str] = [
         str(svt_binary),
         "-i",
@@ -226,16 +347,9 @@ def build_svt_av1_command(
             "--input-depth",
             str(pixel_plan.target_bit_depth),
             "--keyint",
-            str(enc.keyint),
+            str(eff_keyint),
         ]
     )
-
-    extra_pairs: List[Tuple[str, str]] = (
-        parse_extra_svt_options(encode_options.extra_options)
-        if (encode_options is not None and encode_options.extra_options)
-        else []
-    )
-    extra_flag_names = {flag for flag, _ in extra_pairs}
 
     # Saturate all logical CPU cores unless user explicitly sets --lp in extra_options
     if capabilities.supports("--lp") and "--lp" not in extra_flag_names:
@@ -245,7 +359,19 @@ def build_svt_av1_command(
     active_rc_mode = 0
     if rc_name == "capped_crf":
         active_rc_mode = 0
-        base_crf = ov.crf if ov.crf is not None else 22
+        if ov.crf is not None:
+            base_crf = ov.crf
+        elif bpp is not None:
+            if bpp < 0.02:
+                base_crf = 32
+            elif bpp < 0.035:
+                base_crf = 28
+            elif bpp < 0.06:
+                base_crf = 25
+            else:
+                base_crf = 22
+        else:
+            base_crf = 22
         mbr_kbps = eff_bitrate or 3000
         cmd.extend(["--rc", "0", "--crf", str(base_crf)])
         if capabilities.supports("--mbr"):
@@ -280,6 +406,13 @@ def build_svt_av1_command(
         if enc.overshoot_pct is not None and capabilities.supports("--overshoot-pct"):
             cmd.extend(["--overshoot-pct", str(enc.overshoot_pct)])
 
+    roi_active = bool(ov.use_roi_map and roi_map_path is not None)
+    is_low_bitrate = bool(
+        eff_bitrate is not None
+        and ((bpp is not None and bpp < 0.035) or int(eff_bitrate) <= 1600)
+    )
+    is_vod_profile = (profile.name or "").strip().lower() != "live" and active_rc_mode != 2
+
     if capabilities.supports("--progress"):
         cmd.extend(["--progress", "2"])
 
@@ -300,8 +433,9 @@ def build_svt_av1_command(
     if capabilities.supports("--enable-qm"):
         cmd.extend(["--enable-qm", str(enc.enable_qm)])
         if enc.enable_qm:
+            eff_qm_min = max(enc.qm_min, 8) if is_low_bitrate else enc.qm_min
             if capabilities.supports("--qm-min"):
-                cmd.extend(["--qm-min", str(enc.qm_min)])
+                cmd.extend(["--qm-min", str(eff_qm_min)])
             if capabilities.supports("--qm-max"):
                 cmd.extend(["--qm-max", str(enc.qm_max)])
 
@@ -322,19 +456,34 @@ def build_svt_av1_command(
             )
 
         if active_rc_mode != 2:
+            eff_var_boost = (
+                min(enc.variance_boost_strength, 1) if roi_active else enc.variance_boost_strength
+            )
+            if roi_active and eff_var_boost > 0 and capabilities.supports("--enable-variance-boost"):
+                cmd.extend(["--enable-variance-boost", "1"])
             if capabilities.supports("--variance-boost-strength"):
-                cmd.extend(["--variance-boost-strength", str(enc.variance_boost_strength)])
+                cmd.extend(["--variance-boost-strength", str(eff_var_boost)])
             if capabilities.supports("--variance-boost-curve"):
                 cmd.extend(["--variance-boost-curve", str(enc.variance_boost_curve)])
+
+        eff_psy_rd = min(enc.psy_rd, 0.80) if is_low_bitrate else enc.psy_rd
+        eff_sharpness = 0 if is_low_bitrate else enc.sharpness
+        eff_tf_strength = (
+            max(enc.tf_strength, 2) if (is_low_bitrate and is_vod_profile) else enc.tf_strength
+        )
         if capabilities.supports("--psy-rd"):
-            cmd.extend(["--psy-rd", f"{enc.psy_rd:.2f}"])
+            cmd.extend(["--psy-rd", f"{eff_psy_rd:.2f}"])
         if capabilities.supports("--sharpness"):
-            cmd.extend(["--sharpness", str(enc.sharpness)])
+            cmd.extend(["--sharpness", str(eff_sharpness)])
         if capabilities.supports("--tf-strength"):
-            cmd.extend(["--tf-strength", str(enc.tf_strength)])
+            cmd.extend(["--tf-strength", str(eff_tf_strength)])
         if capabilities.supports("--noise-norm-strength"):
             cmd.extend(["--noise-norm-strength", str(enc.noise_norm_strength)])
-        if enc.luminance_qp_bias > 0 and capabilities.supports("--luminance-qp-bias"):
+        if (
+            not roi_active
+            and enc.luminance_qp_bias > 0
+            and capabilities.supports("--luminance-qp-bias")
+        ):
             cmd.extend(["--luminance-qp-bias", str(enc.luminance_qp_bias)])
     elif explicit_tune is not None:
         safe_tune = 0 if (active_rc_mode in (1, 2) and explicit_tune == 3) else explicit_tune
@@ -362,12 +511,11 @@ def build_svt_av1_command(
                     warnings.append(f"Omitted unsupported SVT-AV1 option: {flag} {val}")
 
     # Colorimetry and HDR static metadata
-    effective_color = stream_info.color
-    if encode_options is not None:
-        if encode_options.color_range == "full":
-            effective_color = replace(effective_color, color_range="pc")
-        elif encode_options.color_range == "limited":
-            effective_color = replace(effective_color, color_range="tv")
+    effective_color = resolve_effective_color_info(
+        stream_info.color,
+        encode_options=encode_options,
+        target_bit_depth=pixel_plan.target_bit_depth,
+    )
     cmd.extend(_color_flags_for_svt(effective_color, capabilities))
 
     # Dynamic HDR10+ metadata
@@ -405,6 +553,7 @@ def build_ffmpeg_decode_y4m_command(
     input_path: Path | str,
     pixel_plan: PixelPipelinePlan,
     vf_chain: Optional[Sequence[str]] = None,
+    encode_options: Optional[EncodeOptions] = None,
 ) -> List[str]:
     """Build multithreaded FFmpeg command decoding ``input_path`` to YUV4MPEG2 on stdout."""
     cmd: List[str] = [
@@ -418,7 +567,13 @@ def build_ffmpeg_decode_y4m_command(
         "-map",
         "0:v:0",
     ]
-    raw_vf = list(vf_chain) if vf_chain is not None else list(pixel_plan.ffmpeg_vf_chain)
+    fps_pacing = (encode_options.fps_pacing if encode_options is not None else "cfr").strip().lower()
+    if fps_pacing != "vfr":
+        cmd.extend(["-fps_mode", "cfr"])
+
+    raw_vf = _merge_duplicate_scale_filters(
+        vf_chain if vf_chain is not None else pixel_plan.ffmpeg_vf_chain
+    )
     # Omit redundant pure `format=<target_pix_fmt>` filtergraph when no real filters are active:
     # `-pix_fmt <target_pix_fmt>` performs the exact same bit-exact conversion with lower overhead.
     redundant_fmt = f"format={pixel_plan.target_pix_fmt}"
@@ -429,6 +584,8 @@ def build_ffmpeg_decode_y4m_command(
 
     if active_vf:
         cmd.extend(["-filter_threads", "0", "-vf", ",".join(active_vf)])
+    if pixel_plan.ffmpeg_sws_flags:
+        cmd.extend(["-sws_flags", pixel_plan.ffmpeg_sws_flags])
     cmd.extend(
         [
             "-pix_fmt",
@@ -453,12 +610,7 @@ def build_ffmpeg_mux_command(
     chapters_meta_path: Optional[Path] = None,
 ) -> List[str]:
     """Build FFmpeg muxing command copying AV1 bitstream, audio, subtitles, chapters, and color tags."""
-    color = stream_info.color
-    if encode_options is not None:
-        if encode_options.color_range == "full":
-            color = replace(color, color_range="pc")
-        elif encode_options.color_range == "limited":
-            color = replace(color, color_range="tv")
+    color = resolve_effective_color_info(stream_info.color, encode_options=encode_options)
 
     # Fast legacy path when no HandBrake Studio options are supplied
     if encode_options is None and chapters_meta_path is None:

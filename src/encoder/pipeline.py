@@ -31,6 +31,7 @@ from .options import EncodeOptions, build_video_filter_chain, write_ffmetadata_c
 from .roi_writer import resolve_roi_strength_scale, write_roi_map_file
 from .svt_av1 import (
     EncodeOverrides,
+    _merge_duplicate_scale_filters,
     build_ffmpeg_decode_y4m_command,
     build_ffmpeg_mux_command,
     build_libaom_12bit_command,
@@ -40,6 +41,7 @@ from .svt_av1 import (
     iter_unbuffered_lines,
     parse_ffmpeg_progress_line,
     parse_svt_progress_line,
+    resolve_effective_color_info,
     resolve_effective_rate_control,
 )
 
@@ -462,10 +464,13 @@ def _run_perceptual_analysis_pass(
     total_frames_hint: int = 1,
     t_pipeline_start: Optional[float] = None,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    encode_options: Optional[EncodeOptions] = None,
+    sws_flags: Optional[str] = None,
 ) -> Tuple[List[FrameAnalysis], str]:
     """Decode luma frames via FFmpeg (NVDEC with CPU fallback) overlapped with GPU/CPU analysis."""
     width = effective_width if effective_width is not None else stream_info.width
     height = effective_height if effective_height is not None else stream_info.height
+    vf_chain = _merge_duplicate_scale_filters(vf_chain)
     # Fast path: 8-bit source promoted to 10-bit with no real filters. FFmpeg's
     # yuv420p -> yuv420p10le luma conversion is exactly ``y10 = y8 << 2`` (verified
     # max_diff = 0), so decode 8-bit luma (half the pipe/RAM traffic) and let the
@@ -508,21 +513,36 @@ def _run_perceptual_analysis_pass(
         str(input_path),
         "-map",
         "0:v:0",
-        "-filter_threads",
-        "0",
-        "-vf",
-        ",".join(full_vf),
-        "-pix_fmt",
-        out_pix_fmt,
-        "-f",
-        "rawvideo",
-        "pipe:1",
     ]
+    fps_pacing = (encode_options.fps_pacing if encode_options is not None else "cfr").strip().lower()
+    if fps_pacing != "vfr":
+        base_cmd.extend(["-fps_mode", "cfr"])
+    base_cmd.extend(
+        [
+            "-filter_threads",
+            "0",
+            "-vf",
+            ",".join(full_vf),
+        ]
+    )
+    if sws_flags and not use_8bit_luma_path:
+        base_cmd.extend(["-sws_flags", sws_flags])
+    base_cmd.extend(
+        [
+            "-pix_fmt",
+            out_pix_fmt,
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ]
+    )
 
-    # Build ColorInfo matching the decoded internal bit depth for accurate normalization
-    effective_color = stream_info.color
-    if effective_color.bit_depth != target_bit_depth:
-        effective_color = replace(effective_color, bit_depth=target_bit_depth)
+    # Synchronize ColorInfo with SVT-AV1 encoder (color_range, colorspace, target bit depth)
+    effective_color = resolve_effective_color_info(
+        stream_info.color,
+        encode_options=encode_options,
+        target_bit_depth=target_bit_depth,
+    )
 
     analyzer.reset()
     analyses: List[FrameAnalysis] = []
@@ -1120,20 +1140,7 @@ def encode_video(
             overrides=overrides,
             encode_options=encode_options,
         )
-        eff_roi_strength_opt = roi_strength
-        if (
-            (not eff_roi_strength_opt or eff_roi_strength_opt == "auto")
-            and encode_options is not None
-            and encode_options.roi_strength != "auto"
-        ):
-            eff_roi_strength_opt = encode_options.roi_strength
-        roi_strength_scale = resolve_roi_strength_scale(
-            roi_strength=eff_roi_strength_opt,
-            effective_bitrate_kbps=eff_bitrate_kbps,
-            rate_control=rc_name,
-        )
-
-        # Compute effective output FPS for real-time speed_x telemetry
+        # Compute effective output FPS for real-time speed_x telemetry and bpp ROI scaling
         source_fps = float(stream_info.fps or 24.0)
         if encode_options is not None:
             fm = str(encode_options.fps_mode or "same").strip().lower()
@@ -1147,11 +1154,28 @@ def encode_video(
             elif str(encode_options.deinterlace or "").endswith("_bob") and source_fps > 0:
                 source_fps *= 2.0
 
+        eff_roi_strength_opt = roi_strength
+        if (
+            (not eff_roi_strength_opt or eff_roi_strength_opt == "auto")
+            and encode_options is not None
+            and encode_options.roi_strength != "auto"
+        ):
+            eff_roi_strength_opt = encode_options.roi_strength
+        roi_strength_scale = resolve_roi_strength_scale(
+            roi_strength=eff_roi_strength_opt,
+            effective_bitrate_kbps=eff_bitrate_kbps,
+            rate_control=rc_name,
+            width=eff_w,
+            height=eff_h,
+            fps=source_fps,
+        )
+
         y4m_cmd = build_ffmpeg_decode_y4m_command(
             ffmpeg_binary=ffmpeg_bin,
             input_path=in_path,
             pixel_plan=pixel_plan,
             vf_chain=full_vf_chain,
+            encode_options=encode_options,
         )
         encoded_ivf = work_dir / "encoded.ivf"
         use_roi_active = bool(enable_roi and capabilities.supports("--roi-map-file"))
@@ -1190,7 +1214,11 @@ def encode_video(
                 total_frames_hint=est_total_frames,
                 t_pipeline_start=t_start,
                 progress_callback=_analysis_progress,
+                encode_options=encode_options,
+                sws_flags=pixel_plan.ffmpeg_sws_flags,
             )
+            if hwaccel_used == "cpu":
+                effective_hwaccel = "cpu"
             if analyzer is None:
                 del active_analyzer
                 _release_gpu_memory_quietly()
@@ -1206,6 +1234,8 @@ def encode_video(
                     height=eff_h,
                     block_size=profile.analyzer.block_size,
                     strength_scale=roi_strength_scale,
+                    rate_control=rc_name,
+                    temporal_smoothing=True,
                 )
                 analyzer_backend = analyses[0].backend
                 avg_analysis_ms = round(
@@ -1269,6 +1299,8 @@ def encode_video(
             mid_pct = analysis_pct_end + (99.0 - analysis_pct_end) / 2.0
             p1_stats = _encode_pass(svt_cmd_p1, "Pasada 1/2", (analysis_pct_end, mid_pct), "pass1")
             hwaccel_used = str(p1_stats["hwaccel_used"])
+            if hwaccel_used == "cpu":
+                effective_hwaccel = "cpu"
             if p1_stats["enc_rc"] != 0 or not stats_file.exists() or stats_file.stat().st_size == 0:
                 raise _pass_failure("SvtAv1EncApp Pass 1 failed", p1_stats)
 

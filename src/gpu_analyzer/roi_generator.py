@@ -110,8 +110,14 @@ def generate_delta_qp_map_numpy(
     if temporal_diff is not None:
         td_b = _reshape_blocks(temporal_diff, bs)
         block_motion = np.mean(td_b, axis=(2, 3))
-        # High motion without crisp text/UI can safely absorb higher QP
-        motion_weight = np.clip((block_motion - 0.05) / 0.18, 0.0, 1.0) * (1.0 - text_ui_weight)
+        # Subtract global camera pan so uniform pans are not punished; protect moving shadows & text
+        global_pan = np.median(block_motion)
+        local_chaos = np.maximum(0.0, block_motion - 1.15 * global_pan)
+        motion_weight = (
+            np.clip((local_chaos - 0.05) / 0.18, 0.0, 1.0)
+            * (1.0 - text_ui_weight)
+            * (1.0 - 0.75 * dark_weight)
+        )
     else:
         motion_weight = np.zeros_like(mean_luma)
 

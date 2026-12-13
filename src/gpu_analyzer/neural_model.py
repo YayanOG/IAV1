@@ -205,6 +205,18 @@ def _fill_perceptual_channels_inplace(
         - 4.0 * p[1:-1, 1:-1]
     )
     np.abs(lap_inner, out=lap[1:-1, 1:-1])
+
+    if p.shape[0] >= 3 and p.shape[1] >= 3:
+        grad_mag[0, :] = grad_mag[1, :]
+        grad_mag[-1, :] = grad_mag[-2, :]
+        grad_mag[:, 0] = grad_mag[:, 1]
+        grad_mag[:, -1] = grad_mag[:, -2]
+
+        lap[0, :] = lap[1, :]
+        lap[-1, :] = lap[-2, :]
+        lap[:, 0] = lap[:, 1]
+        lap[:, -1] = lap[:, -2]
+
     return p
 
 
@@ -685,12 +697,14 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
         logits: np.ndarray,
         motion_mad: float,
         elapsed_ms: float,
+        sb_motion: Optional[np.ndarray] = None,
     ) -> FrameAnalysis:
-        delta_qp_map = np.clip(
-            np.rint(delta_float),
+        delta_f32 = np.clip(
+            np.asarray(delta_float, dtype=np.float32),
             float(self.config.min_delta_qp),
             float(self.config.max_delta_qp),
-        ).astype(np.int8)
+        )
+        delta_qp_map = np.rint(delta_f32).astype(np.int8)
         scene_idx = int(np.argmax(logits)) % len(SCENE_LABELS)
         scene_type = SCENE_LABELS[scene_idx]
         return FrameAnalysis(
@@ -705,6 +719,12 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
                 "motion_mad": round(float(motion_mad), 5),
                 "scene_confidence": round(float(np.max(_softmax(logits))), 4),
             },
+            delta_qp_float=delta_f32.copy(),
+            sb_motion=(
+                np.asarray(sb_motion, dtype=np.float32).copy()
+                if sb_motion is not None
+                else None
+            ),
         )
 
     def analyze_frames_batch(
@@ -800,22 +820,53 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
                 input_8bit_to_10bit=is_8to10,
             )
 
-            # Compute per-frame motion MAD on GPU
+            # Compute per-frame motion MAD and 64x64 superblock motion on GPU
+            import torch.nn.functional as F_nn  # type: ignore[import-not-found]
+
             perc_gpu = channels_gpu[:, 0]  # (B, H, W)
+            bs = max(1, int(self.config.block_size))
+            pad_h = (bs - (orig_h % bs)) % bs
+            pad_w = (bs - (orig_w % bs)) % bs
+
+            def _pool_sb_motion_gpu(diff_bhw: Any) -> np.ndarray:
+                x_in = diff_bhw.unsqueeze(1)
+                if pad_h or pad_w:
+                    x_in = F_nn.pad(x_in, (0, pad_w, 0, pad_h), mode="replicate")
+                pooled = F_nn.avg_pool2d(x_in, kernel_size=bs, stride=bs)[:, 0]
+                return pooled[:, :expected_rows, :expected_cols].cpu().numpy().astype(np.float32, copy=False)
+
             motion_mads: List[float] = []
-            if n == 1:
-                if self._gpu_prev_perceptual is not None and self._gpu_prev_perceptual.shape == perc_gpu[0].shape:
-                    mad0 = float(torch.mean(torch.abs(perc_gpu[0] - self._gpu_prev_perceptual)).item())
-                else:
-                    mad0 = 0.0
-                motion_mads.append(mad0)
+            sb_motions: List[np.ndarray] = []
+            has_prev0 = (
+                self._gpu_prev_perceptual is not None
+                and self._gpu_prev_perceptual.shape == perc_gpu[0].shape
+            )
+            if has_prev0:
+                diff0 = torch.abs(perc_gpu[0] - self._gpu_prev_perceptual)
+                mad0 = float(torch.mean(diff0).item())
             else:
-                diffs = torch.abs(perc_gpu[1:] - perc_gpu[:-1]).mean(dim=(1, 2))
-                if self._gpu_prev_perceptual is not None and self._gpu_prev_perceptual.shape == perc_gpu[0].shape:
-                    mad0 = float(torch.mean(torch.abs(perc_gpu[0] - self._gpu_prev_perceptual)).item())
+                diff0 = None
+                mad0 = 0.0
+
+            if n == 1:
+                motion_mads.append(mad0)
+                if diff0 is not None:
+                    sb_motions.append(_pool_sb_motion_gpu(diff0.unsqueeze(0))[0])
                 else:
-                    mad0 = 0.0
-                motion_mads = [mad0] + [float(v) for v in diffs.cpu().tolist()]
+                    sb_motions.append(np.zeros((expected_rows, expected_cols), dtype=np.float32))
+            else:
+                diffs_spatial = torch.abs(perc_gpu[1:] - perc_gpu[:-1])  # (B-1, H, W)
+                diffs_mean = diffs_spatial.mean(dim=(1, 2))
+                motion_mads = [mad0] + [float(v) for v in diffs_mean.cpu().tolist()]
+                if diff0 is not None:
+                    all_diffs = torch.cat([diff0.unsqueeze(0), diffs_spatial], dim=0)
+                    pooled_all = _pool_sb_motion_gpu(all_diffs)
+                    sb_motions = [pooled_all[i] for i in range(n)]
+                else:
+                    pooled_rest = _pool_sb_motion_gpu(diffs_spatial)
+                    sb_motions = [np.zeros((expected_rows, expected_cols), dtype=np.float32)] + [
+                        pooled_rest[i] for i in range(n - 1)
+                    ]
             # Must clone because _gpu_ch_buf is reused on the next batch
             self._gpu_prev_perceptual = perc_gpu[-1].detach().clone()
 
@@ -834,6 +885,7 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
                         logits=scene_logits[i],
                         motion_mad=motion_mads[i],
                         elapsed_ms=per_frame_ms,
+                        sb_motion=sb_motions[i],
                     )
                 )
             return results
@@ -841,13 +893,19 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
         # Batched NumPy LUT path (CPU ORT or non-integer inputs)
         batch_channels = np.empty((n, 4, orig_h, orig_w), dtype=np.float32)
         motion_mads = []
+        sb_motions = []
+        bs = max(1, int(self.config.block_size))
         prev_p = self._prev_perceptual
         for i, luma_raw in enumerate(luma_list):
             perc = _fill_perceptual_channels_inplace(batch_channels[i], luma_raw, color_info)
             if prev_p is not None and prev_p.shape == perc.shape:
-                motion_mads.append(float(np.mean(np.abs(perc - prev_p))))
+                abs_diff = np.abs(perc - prev_p)
+                motion_mads.append(float(np.mean(abs_diff)))
+                sb_m = np.mean(_reshape_blocks(abs_diff, bs), axis=(2, 3)).astype(np.float32)
+                sb_motions.append(sb_m[:expected_rows, :expected_cols])
             else:
                 motion_mads.append(0.0)
+                sb_motions.append(np.zeros((expected_rows, expected_cols), dtype=np.float32))
             prev_p = perc
         self._prev_perceptual = prev_p.copy() if prev_p is not None else None
 
@@ -866,6 +924,7 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
                     logits=scene_logits[i],
                     motion_mad=motion_mads[i],
                     elapsed_ms=per_frame_ms,
+                    sb_motion=sb_motions[i],
                 )
             )
         return results
@@ -886,15 +945,24 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
 
         luma_raw = _extract_luma_plane_numpy(frame_tensor)
         orig_h, orig_w = luma_raw.shape
+        prev_before = self._prev_perceptual
         channels, prev_p, motion_mad = build_perceptual_input_channels(
             luma_raw,
             color_info,
-            prev_perceptual=self._prev_perceptual,
+            prev_perceptual=prev_before,
         )
         self._prev_perceptual = prev_p
 
-        expected_rows = (orig_h + self.config.block_size - 1) // self.config.block_size
-        expected_cols = (orig_w + self.config.block_size - 1) // self.config.block_size
+        bs = max(1, int(self.config.block_size))
+        expected_rows = (orig_h + bs - 1) // bs
+        expected_cols = (orig_w + bs - 1) // bs
+        if prev_before is not None and prev_p is not None and prev_before.shape == prev_p.shape:
+            abs_diff = np.abs(prev_p - prev_before)
+            sb_motion: np.ndarray = np.mean(_reshape_blocks(abs_diff, bs), axis=(2, 3)).astype(
+                np.float32
+            )[:expected_rows, :expected_cols]
+        else:
+            sb_motion = np.zeros((expected_rows, expected_cols), dtype=np.float32)
 
         if self._ort_session is not None:
             delta_out, scene_logits = self._ort_session.run(
@@ -930,6 +998,7 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
             logits=logits,
             motion_mad=motion_mad,
             elapsed_ms=elapsed_ms,
+            sb_motion=sb_motion,
         )
 
 

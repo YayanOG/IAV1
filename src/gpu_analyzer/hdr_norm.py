@@ -305,6 +305,18 @@ def build_perceptual_input_channels_batch_torch(
         - 4.0 * perceptual[:, 1:-1, 1:-1]
     )
 
+    h, w = int(perceptual.shape[1]), int(perceptual.shape[2])
+    if h >= 3 and w >= 3:
+        grad_mag[:, 0, :] = grad_mag[:, 1, :]
+        grad_mag[:, -1, :] = grad_mag[:, -2, :]
+        grad_mag[:, :, 0] = grad_mag[:, :, 1]
+        grad_mag[:, :, -1] = grad_mag[:, :, -2]
+
+        lap[:, 0, :] = lap[:, 1, :]
+        lap[:, -1, :] = lap[:, -2, :]
+        lap[:, :, 0] = lap[:, :, 1]
+        lap[:, :, -1] = lap[:, :, -2]
+
     return torch.stack([perceptual, grad_mag, lap, nits_log], dim=1)
 
 
@@ -381,5 +393,16 @@ def build_perceptual_input_channels_uniform_torch(
     lap_inner.add_(p[:, 1:-1, 2:])
     lap_inner.add_(p[:, 1:-1, 1:-1], alpha=-4.0)
     lap_inner.abs_()
+
+    if h >= 3 and w >= 3:
+        grad[:, 0, :] = grad[:, 1, :]
+        grad[:, -1, :] = grad[:, -2, :]
+        grad[:, :, 0] = grad[:, :, 1]
+        grad[:, :, -1] = grad[:, :, -2]
+
+        lap[:, 0, :] = lap[:, 1, :]
+        lap[:, -1, :] = lap[:, -2, :]
+        lap[:, :, 0] = lap[:, :, 1]
+        lap[:, :, -1] = lap[:, :, -2]
 
     return out
