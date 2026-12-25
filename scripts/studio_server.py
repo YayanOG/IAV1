@@ -32,25 +32,18 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src import __version__ as IAV1_VERSION
-from src.color_hdr.inspector import ColorInfo, HDRFormat, inspect_media
-from src.encoder.svt_av1 import (
+from src.encoder.progress import (
     build_progress_payload,
     iter_unbuffered_lines,
     parse_ffmpeg_progress_line,
     parse_svt_progress_line,
 )
-from src.models_registry import (
-    DEFAULT_CHECKPOINT_PATH,
-    DEFAULT_MANIFEST_PATH,
-    DEFAULT_RELEASES_DIR,
-    list_models_catalog,
-    package_current_model,
-    publish_model_to_github,
-    resolve_model_label,
-)
 
 UI_DIR = PROJECT_ROOT / "src" / "studio_ui"
 DEFAULT_MODEL_PATH = PROJECT_ROOT / "models" / "iav1_perceptual_v02.onnx"
+DEFAULT_MANIFEST_PATH = PROJECT_ROOT / "models_manifest.json"
+DEFAULT_RELEASES_DIR = PROJECT_ROOT / "models" / "releases"
+DEFAULT_CHECKPOINT_PATH = PROJECT_ROOT / "models" / "checkpoints" / "last_checkpoint.pt"
 DEFAULT_HISTORY_PATH = PROJECT_ROOT / "temp" / "studio_benchmarks.json"
 DEFAULT_QUEUE_PATH = PROJECT_ROOT / "temp" / "studio_queue.json"
 DEFAULT_PRESETS_PATH = PROJECT_ROOT / "temp" / "studio_presets.json"
@@ -240,17 +233,18 @@ def format_duration(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def format_color_badge(color: ColorInfo) -> str:
+def format_color_badge(color: Any) -> str:
     """Map ColorInfo to a concise HandBrake-style color space badge."""
-    if color.hdr_format == HDRFormat.DOLBY_VISION:
+    hdr_val = str(getattr(color.hdr_format, "value", color.hdr_format) or "sdr").lower()
+    if hdr_val == "dolby_vision":
         return "Dolby Vision"
-    if color.hdr_format == HDRFormat.HDR10_PLUS:
+    if hdr_val == "hdr10+":
         return "HDR10+"
-    if color.hdr_format == HDRFormat.HDR10 or color.is_pq:
+    if hdr_val == "hdr10" or getattr(color, "is_pq", False):
         return "HDR10 PQ"
-    if color.hdr_format == HDRFormat.HLG or color.is_hlg:
+    if hdr_val == "hlg" or getattr(color, "is_hlg", False):
         return "HLG"
-    primaries = (color.color_primaries or "bt709").lower()
+    primaries = (getattr(color, "color_primaries", None) or "bt709").lower()
     if "709" in primaries or primaries in {"unknown", "unspecified", ""}:
         return "SDR BT.709"
     return f"SDR {primaries.upper()}"
@@ -469,6 +463,13 @@ def detect_auto_crop(
         "left": max(0, cx),
         "right": max(0, src_w - cw - cx),
     }
+
+
+def inspect_media(*args: Any, **kwargs: Any) -> Any:
+    """Lazy wrapper around ``src.color_hdr.inspector.inspect_media``."""
+    from src.color_hdr.inspector import inspect_media as _inspect_media
+
+    return _inspect_media(*args, **kwargs)
 
 
 def probe_media_file(
@@ -2296,6 +2297,8 @@ class StudioJobManager:
             parsed["elapsed_total_sec"] = elapsed
             req_model_path = str(payload.get("model_path") or "").strip() or None
             parsed["model_path"] = req_model_path or str(self.active_model_path)
+            from src.models_registry import resolve_model_label
+
             parsed["model_name"] = (
                 str(payload.get("model_name") or "").strip()
                 or resolve_model_label(
@@ -2419,7 +2422,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_file(self, file_path: Path, content_type: Optional[str] = None) -> None:
+    def _send_file(
+        self,
+        file_path: Path,
+        content_type: Optional[str] = None,
+        cache_control: str = "no-store",
+    ) -> None:
         if not file_path.is_file():
             self._send_json({"error": "Archivo no encontrado"}, status=HTTPStatus.NOT_FOUND)
             return
@@ -2428,7 +2436,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(raw)
 
@@ -2461,7 +2469,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if not _SAFE_FILENAME_RE.match(rel):
                 self._send_json({"error": "Nombre de recurso inválido"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            self._send_file(self.server.ui_dir / rel)
+            self._send_file(self.server.ui_dir / rel, cache_control="max-age=60")
             return
 
         if path.startswith("/assets/"):
@@ -2469,7 +2477,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if not _SAFE_FILENAME_RE.match(rel):
                 self._send_json({"error": "Nombre de recurso inválido"}, status=HTTPStatus.BAD_REQUEST)
                 return
-            self._send_file(PROJECT_ROOT / "assets" / rel)
+            self._send_file(PROJECT_ROOT / "assets" / rel, cache_control="max-age=60")
             return
 
         if path.startswith("/api/frame/"):
@@ -2519,7 +2527,39 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             self._send_json(get_model_info(self.server.model_path))
             return
 
+        if path == "/api/bootstrap":
+            from src.models_registry import list_models_catalog
+
+            queue_items = self.server.queue_store.list_items()
+            job_status = self.server.job_manager.get_status()
+            self._send_json(
+                {
+                    "presets": self.server.preset_store.list_presets(),
+                    "queue": {
+                        "items": queue_items,
+                        "pending_count": sum(1 for x in queue_items if x.get("status") == "pending"),
+                        "running": job_status.get("status") == "running"
+                        and job_status.get("job_type") == "queue",
+                    },
+                    "status": job_status,
+                    "samples": list_sample_videos(
+                        self.server.custom_samples_dir,
+                        self.server.synthetic_samples_dir,
+                    ),
+                    "models": list_models_catalog(
+                        active_model_path=self.server.model_path,
+                        releases_dir=self.server.releases_dir,
+                        manifest_path=self.server.manifest_path,
+                        checkpoint_path=self.server.checkpoint_path,
+                    ),
+                    "history": self.server.history_store.load(),
+                }
+            )
+            return
+
         if path == "/api/models":
+            from src.models_registry import list_models_catalog
+
             self._send_json(
                 list_models_catalog(
                     active_model_path=self.server.model_path,
@@ -2730,6 +2770,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/models/package":
+                from src.models_registry import package_current_model
+
                 res = package_current_model(
                     version=str(body.get("version") or ""),
                     codename=str(body.get("codename") or ""),
@@ -2744,6 +2786,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/models/publish-gh":
+                from src.models_registry import publish_model_to_github
+
                 model_id = str(body.get("model_id") or body.get("id") or "").strip()
                 if not model_id:
                     self._send_json({"error": "Se requiere 'model_id'."}, status=HTTPStatus.BAD_REQUEST)
@@ -2902,17 +2946,35 @@ def build_studio_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _deferred_startup_cleanup(
+    frames_dir: Path = DEFAULT_FRAMES_DIR,
+    delay_sec: float = 1.5,
+) -> None:
+    """Clean stale preview frames in a background daemon thread after window startup."""
+    time.sleep(max(0.0, float(delay_sec)))
+    try:
+        cleanup_directory(frames_dir, keep_latest=0)
+    except Exception:
+        pass
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_studio_arg_parser()
     args = parser.parse_args(argv)
 
-    cleanup_directory(DEFAULT_FRAMES_DIR, keep_latest=0)
     server = create_studio_server(host=args.host, port=args.port)
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}"
 
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
+
+    threading.Thread(
+        target=_deferred_startup_cleanup,
+        args=(DEFAULT_FRAMES_DIR, 1.5),
+        name="iav1-studio-deferred-cleanup",
+        daemon=True,
+    ).start()
 
     try:
         if args.server_only:

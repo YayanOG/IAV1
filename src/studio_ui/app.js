@@ -176,63 +176,67 @@
     updateEncodeSummary();
   }
 
+  function applyModelsCatalog(data) {
+    state.modelsCatalog = data || {};
+    const active = state.modelsCatalog.active_model || {};
+    const releases = state.modelsCatalog.releases || [];
+
+    const sel = $("active-model-select");
+    const prevVal = state.selectedModelPath || sel.value;
+    sel.innerHTML = "";
+
+    const addedLabels = new Set();
+
+    // Published / stable models first (e.g. IAV1 General v0.2) without raw .onnx names
+    for (const rel of releases) {
+      if (!rel.local_exists) continue;
+      const cleanLabel = rel.display_name || "IAV1 General v0.2";
+      const opt = document.createElement("option");
+      opt.value = rel.local_path;
+      opt.textContent = cleanLabel;
+      opt.dataset.label = cleanLabel;
+      opt.dataset.exists = "true";
+      opt.title = `${cleanLabel} (${rel.size_mb} MB)`;
+      sel.appendChild(opt);
+      addedLabels.add(cleanLabel);
+    }
+
+    // Active dev model if checkpoint exists (IAV1 General (Dev)) or fallback if no releases
+    if (active.is_dev || sel.options.length === 0) {
+      const activeLabel = active.display_name || (active.is_dev ? "IAV1 General (Dev)" : "IAV1 General v0.2");
+      if (!addedLabels.has(activeLabel)) {
+        const devOpt = document.createElement("option");
+        devOpt.value = active.local_path || "";
+        devOpt.textContent = active.local_exists ? activeLabel : `${activeLabel} (No encontrado)`;
+        devOpt.dataset.label = activeLabel;
+        devOpt.dataset.exists = active.local_exists ? "true" : "false";
+        devOpt.title = active.local_exists
+          ? `${activeLabel} (${active.size_mb} MB) · Actualizado: ${active.updated_display || ""}`
+          : `Modelo no encontrado`;
+        sel.appendChild(devOpt);
+      }
+    }
+
+    if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
+      sel.value = prevVal;
+    }
+    updateSelectedModelFromSelect();
+
+    const activeMeta = $("active-model-meta");
+    if (activeMeta) {
+      const label = active.display_name || "IAV1 General v0.2";
+      activeMeta.textContent = active.local_exists
+        ? `${label} · ${active.size_mb} MB · ${active.updated_display || ""}`
+        : `${label} (No encontrado)`;
+    }
+
+    renderReleasesList(releases);
+  }
+
   async function loadModelsCatalog() {
     try {
       const data = await api("/api/models");
-      state.modelsCatalog = data;
-      const active = data.active_model || {};
-      const releases = data.releases || [];
-
-      const sel = $("active-model-select");
-      const prevVal = state.selectedModelPath || sel.value;
-      sel.innerHTML = "";
-
-      const addedLabels = new Set();
-
-      // Published / stable models first (e.g. IAV1 General v0.2) without raw .onnx names
-      for (const rel of releases) {
-        if (!rel.local_exists) continue;
-        const cleanLabel = rel.display_name || "IAV1 General v0.2";
-        const opt = document.createElement("option");
-        opt.value = rel.local_path;
-        opt.textContent = cleanLabel;
-        opt.dataset.label = cleanLabel;
-        opt.dataset.exists = "true";
-        opt.title = `${cleanLabel} (${rel.size_mb} MB)`;
-        sel.appendChild(opt);
-        addedLabels.add(cleanLabel);
-      }
-
-      // Active dev model if checkpoint exists (IAV1 General (Dev)) or fallback if no releases
-      if (active.is_dev || sel.options.length === 0) {
-        const activeLabel = active.display_name || (active.is_dev ? "IAV1 General (Dev)" : "IAV1 General v0.2");
-        if (!addedLabels.has(activeLabel)) {
-          const devOpt = document.createElement("option");
-          devOpt.value = active.local_path || "";
-          devOpt.textContent = active.local_exists ? activeLabel : `${activeLabel} (No encontrado)`;
-          devOpt.dataset.label = activeLabel;
-          devOpt.dataset.exists = active.local_exists ? "true" : "false";
-          devOpt.title = active.local_exists
-            ? `${activeLabel} (${active.size_mb} MB) · Actualizado: ${active.updated_display || ""}`
-            : `Modelo no encontrado`;
-          sel.appendChild(devOpt);
-        }
-      }
-
-      if (prevVal && Array.from(sel.options).some((o) => o.value === prevVal)) {
-        sel.value = prevVal;
-      }
-      updateSelectedModelFromSelect();
-
-      const activeMeta = $("active-model-meta");
-      if (activeMeta) {
-        const label = active.display_name || "IAV1 General v0.2";
-        activeMeta.textContent = active.local_exists
-          ? `${label} · ${active.size_mb} MB · ${active.updated_display || ""}`
-          : `${label} (No encontrado)`;
-      }
-
-      renderReleasesList(releases);
+      applyModelsCatalog(data);
     } catch {
       const badge = $("model-badge");
       if (badge) {
@@ -974,24 +978,28 @@
     updateEncodeSummary();
   }
 
+  function applyPresets(presets) {
+    state.presets = Array.isArray(presets) ? presets : [];
+    const sel = $("preset-select");
+    const prev = state.activePresetId || sel.value;
+    sel.innerHTML = "";
+    for (const p of state.presets) {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = `${p.builtin ? "[IAV1] " : "[Usuario] "}${p.name}`;
+      sel.appendChild(opt);
+    }
+    if (prev && state.presets.some((p) => p.id === prev)) {
+      sel.value = prev;
+    }
+    state.activePresetId = sel.value;
+    updatePresetInfo();
+  }
+
   async function loadPresets() {
     try {
       const data = await api("/api/presets");
-      state.presets = data.presets || [];
-      const sel = $("preset-select");
-      const prev = state.activePresetId || sel.value;
-      sel.innerHTML = "";
-      for (const p of state.presets) {
-        const opt = document.createElement("option");
-        opt.value = p.id;
-        opt.textContent = `${p.builtin ? "[IAV1] " : "[Usuario] "}${p.name}`;
-        sel.appendChild(opt);
-      }
-      if (prev && state.presets.some((p) => p.id === prev)) {
-        sel.value = prev;
-      }
-      state.activePresetId = sel.value;
-      updatePresetInfo();
+      applyPresets(data.presets || []);
     } catch {
       // ignore
     }
@@ -1069,11 +1077,15 @@
   }
 
   // ---------- Queue Management ----------
+  function applyQueue(data) {
+    state.queue = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
+    renderQueue();
+  }
+
   async function loadQueue() {
     try {
       const data = await api("/api/queue");
-      state.queue = data.items || [];
-      renderQueue();
+      applyQueue(data);
     } catch {
       // ignore
     }
@@ -1173,11 +1185,15 @@
   }
 
   // ---------- Samples & Video Selectors ----------
+  function applySamples(samples) {
+    state.samples = Array.isArray(samples) ? samples : [];
+    refreshVideoSelectors();
+  }
+
   async function loadSamples() {
     try {
       const data = await api("/api/samples");
-      state.samples = data.samples || [];
-      refreshVideoSelectors();
+      applySamples(data.samples || []);
     } catch {
       state.samples = [];
     }
@@ -1352,82 +1368,86 @@
     return parts.join(" • ");
   }
 
+  async function applyJobStatus(st) {
+    const running = st.status === "running";
+
+    $("btn-stop-job").disabled = !running;
+    $("btn-start-encode").disabled = running || !state.source;
+    $("btn-run-benchmark").disabled = running;
+
+    const prog = $("job-progress");
+    const pctVal = Number(st.percent ?? st.progress ?? 0);
+    if (running && st.indeterminate && pctVal <= 0) {
+      prog.removeAttribute("value");
+    } else {
+      prog.value = pctVal;
+    }
+
+    $("job-stage-text").textContent = st.stage || "Listo";
+    prog.dataset.state = st.status || "idle";
+    if (running && !st.indeterminate && (st.total_frames > 0 || pctVal > 0)) {
+      $("job-elapsed-text").textContent = formatLiveProgressLine(st);
+    } else if (running && st.elapsed_sec) {
+      $("job-elapsed-text").textContent = `Transcurrido ${formatSec(st.elapsed_sec)}`;
+    } else if (st.status === "completed" && st.elapsed_sec) {
+      $("job-elapsed-text").textContent = `100.0 % • Transcurrido ${formatSec(st.elapsed_sec)}`;
+    } else if (st.status === "cancelled" && st.elapsed_sec) {
+      $("job-elapsed-text").textContent = `Detenido (${pctVal.toFixed(1)} %) • Transcurrido ${formatSec(st.elapsed_sec)}`;
+    } else if (st.status === "failed") {
+      $("job-elapsed-text").textContent = st.elapsed_sec
+        ? `Error • Transcurrido ${formatSec(st.elapsed_sec)}`
+        : "Error";
+    } else {
+      $("job-elapsed-text").textContent = "";
+    }
+
+    if (Array.isArray(st.logs) && st.logs.length) {
+      const logEl = $("job-log-output");
+      logEl.textContent = st.logs.join("\n");
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+    if (typeof st.log_count === "number") {
+      state.lastLogCount = st.log_count;
+    }
+
+    if (Array.isArray(st.recent_videos) && st.recent_videos.length !== state.recentVideos.length) {
+      state.recentVideos = st.recent_videos;
+      refreshVideoSelectors();
+    }
+
+    if (state.lastJobStatus === "running" && !running) {
+      stopPolling();
+      await loadQueue();
+      if (st.status === "completed") {
+        if (st.job_type === "benchmark" && st.result) {
+          renderBenchmarkResults(st.result);
+          await loadBenchmarkHistory();
+          showToast("Benchmark completado con éxito", "success");
+        } else if ((st.job_type === "encode" || st.job_type === "queue") && st.result) {
+          showToast(
+            st.job_type === "queue"
+              ? `Cola finalizada (${st.result.completed} OK)`
+              : `Codificación lista: ${st.result.output_name} (${st.result.size_mb} MB)`,
+            "success"
+          );
+          await handleWhenDoneAction(st.result);
+        }
+      } else if (st.status === "failed") {
+        showToast(st.error || "La tarea falló.", "error");
+      } else if (st.status === "cancelled") {
+        showToast("Tarea detenida por el usuario.", "info");
+      }
+    }
+    state.lastJobStatus = st.status;
+  }
+
   async function pollJobStatus() {
     if (state.pollInFlight) return;
     state.pollInFlight = true;
     try {
       const qs = state.lastLogCount >= 0 ? `?since_log=${state.lastLogCount}` : "";
       const st = await api(`/api/status${qs}`);
-      const running = st.status === "running";
-
-      $("btn-stop-job").disabled = !running;
-      $("btn-start-encode").disabled = running || !state.source;
-      $("btn-run-benchmark").disabled = running;
-
-      const prog = $("job-progress");
-      const pctVal = Number(st.percent ?? st.progress ?? 0);
-      if (running && st.indeterminate && pctVal <= 0) {
-        prog.removeAttribute("value");
-      } else {
-        prog.value = pctVal;
-      }
-
-      $("job-stage-text").textContent = st.stage || "Listo";
-      prog.dataset.state = st.status || "idle";
-      if (running && !st.indeterminate && (st.total_frames > 0 || pctVal > 0)) {
-        $("job-elapsed-text").textContent = formatLiveProgressLine(st);
-      } else if (running && st.elapsed_sec) {
-        $("job-elapsed-text").textContent = `Transcurrido ${formatSec(st.elapsed_sec)}`;
-      } else if (st.status === "completed" && st.elapsed_sec) {
-        $("job-elapsed-text").textContent = `100.0 % • Transcurrido ${formatSec(st.elapsed_sec)}`;
-      } else if (st.status === "cancelled" && st.elapsed_sec) {
-        $("job-elapsed-text").textContent = `Detenido (${pctVal.toFixed(1)} %) • Transcurrido ${formatSec(st.elapsed_sec)}`;
-      } else if (st.status === "failed") {
-        $("job-elapsed-text").textContent = st.elapsed_sec
-          ? `Error • Transcurrido ${formatSec(st.elapsed_sec)}`
-          : "Error";
-      } else {
-        $("job-elapsed-text").textContent = "";
-      }
-
-      if (Array.isArray(st.logs) && st.logs.length) {
-        const logEl = $("job-log-output");
-        logEl.textContent = st.logs.join("\n");
-        logEl.scrollTop = logEl.scrollHeight;
-      }
-      if (typeof st.log_count === "number") {
-        state.lastLogCount = st.log_count;
-      }
-
-      if (Array.isArray(st.recent_videos) && st.recent_videos.length !== state.recentVideos.length) {
-        state.recentVideos = st.recent_videos;
-        refreshVideoSelectors();
-      }
-
-      if (state.lastJobStatus === "running" && !running) {
-        stopPolling();
-        await loadQueue();
-        if (st.status === "completed") {
-          if (st.job_type === "benchmark" && st.result) {
-            renderBenchmarkResults(st.result);
-            await loadBenchmarkHistory();
-            showToast("Benchmark completado con éxito", "success");
-          } else if ((st.job_type === "encode" || st.job_type === "queue") && st.result) {
-            showToast(
-              st.job_type === "queue"
-                ? `Cola finalizada (${st.result.completed} OK)`
-                : `Codificación lista: ${st.result.output_name} (${st.result.size_mb} MB)`,
-              "success"
-            );
-            await handleWhenDoneAction(st.result);
-          }
-        } else if (st.status === "failed") {
-          showToast(st.error || "La tarea falló.", "error");
-        } else if (st.status === "cancelled") {
-          showToast("Tarea detenida por el usuario.", "info");
-        }
-      }
-      state.lastJobStatus = st.status;
+      await applyJobStatus(st);
     } catch {
       stopPolling();
     } finally {
@@ -1530,38 +1550,42 @@
     svg.innerHTML = parts.join("");
   }
 
+  function applyBenchmarkHistory(history) {
+    state.history = Array.isArray(history) ? history : [];
+    const tbody = $("bench-history-body");
+    if (!state.history.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">Aún no hay benchmarks guardados.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = state.history
+      .map((item) => {
+        const s = item.summary || {};
+        const dt = (item.recorded_utc || item.timestamp_utc || "").replace("T", " ").replace("Z", "");
+        const d = s.ssimulacra2_delta;
+        const dClass = d == null ? "neutral" : d >= 0 ? "good" : "bad";
+        const dText = d == null ? "N/A" : `${d > 0 ? "+" : ""}${Number(d).toFixed(2)}`;
+        const modelLabel = item.model_name || "Latest";
+        return `
+          <tr data-id="${escapeHtml(item.id)}">
+            <td>${escapeHtml(dt)}</td>
+            <td><strong>${escapeHtml(item.clip_name || "Clip")}</strong></td>
+            <td><span class="pill">${escapeHtml(modelLabel)}</span></td>
+            <td>${escapeHtml(item.range_label || "Completo")} · CRF ${escapeHtml((item.crfs || []).join(","))}</td>
+            <td>${formatNum(s.std_ssimulacra2, 2)} → <strong>${formatNum(s.iav1_ssimulacra2, 2)}</strong></td>
+            <td><span class="delta-pill ${dClass}">${dText}</span></td>
+            <td>${formatNum(s.std_bitrate_kbps, 0)} → ${formatNum(s.iav1_bitrate_kbps, 0)}</td>
+            <td><button class="btn-icon-del" data-del="${escapeHtml(item.id)}" title="Eliminar" type="button">✕</button></td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
+
   async function loadBenchmarkHistory() {
     try {
       const data = await api("/api/benchmarks/history");
-      state.history = data.history || [];
-      const tbody = $("bench-history-body");
-      if (!state.history.length) {
-        tbody.innerHTML = '<tr><td colspan="8" class="empty-cell">Aún no hay benchmarks guardados.</td></tr>';
-        return;
-      }
-
-      tbody.innerHTML = state.history
-        .map((item) => {
-          const s = item.summary || {};
-          const dt = (item.recorded_utc || item.timestamp_utc || "").replace("T", " ").replace("Z", "");
-          const d = s.ssimulacra2_delta;
-          const dClass = d == null ? "neutral" : d >= 0 ? "good" : "bad";
-          const dText = d == null ? "N/A" : `${d > 0 ? "+" : ""}${Number(d).toFixed(2)}`;
-          const modelLabel = item.model_name || "Latest";
-          return `
-            <tr data-id="${escapeHtml(item.id)}">
-              <td>${escapeHtml(dt)}</td>
-              <td><strong>${escapeHtml(item.clip_name || "Clip")}</strong></td>
-              <td><span class="pill">${escapeHtml(modelLabel)}</span></td>
-              <td>${escapeHtml(item.range_label || "Completo")} · CRF ${escapeHtml((item.crfs || []).join(","))}</td>
-              <td>${formatNum(s.std_ssimulacra2, 2)} → <strong>${formatNum(s.iav1_ssimulacra2, 2)}</strong></td>
-              <td><span class="delta-pill ${dClass}">${dText}</span></td>
-              <td>${formatNum(s.std_bitrate_kbps, 0)} → ${formatNum(s.iav1_bitrate_kbps, 0)}</td>
-              <td><button class="btn-icon-del" data-del="${escapeHtml(item.id)}" title="Eliminar" type="button">✕</button></td>
-            </tr>
-          `;
-        })
-        .join("");
+      applyBenchmarkHistory(data.history || []);
     } catch {
       // ignore
     }
@@ -2192,14 +2216,32 @@
     bindEvents();
     updateQualityPanel();
     updateEncodeSummary();
-    await Promise.all([
-      loadModelsCatalog(),
-      loadSamples(),
-      loadBenchmarkHistory(),
-      loadPresets(),
-      loadQueue(),
-    ]);
-    await pollJobStatus();
+    try {
+      const boot = await api("/api/bootstrap");
+      applyModelsCatalog(boot.models || {});
+      applySamples(boot.samples || []);
+      applyPresets(boot.presets || []);
+      applyQueue(boot.queue || { items: [] });
+      if (Array.isArray(boot.history)) {
+        applyBenchmarkHistory(boot.history);
+      } else {
+        await loadBenchmarkHistory();
+      }
+      if (boot.status) {
+        await applyJobStatus(boot.status);
+      } else {
+        await pollJobStatus();
+      }
+    } catch {
+      await Promise.all([
+        loadModelsCatalog(),
+        loadSamples(),
+        loadBenchmarkHistory(),
+        loadPresets(),
+        loadQueue(),
+      ]);
+      await pollJobStatus();
+    }
     if (state.lastJobStatus === "running") {
       startPolling();
     }

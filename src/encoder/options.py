@@ -390,16 +390,19 @@ def build_video_filter_chain(
         filters.append(_DENOISE_FILTERS[options.denoise])
 
     # 4. Flip & Rotate
-    if options.hflip:
-        filters.append("hflip")
-    if options.rotate == 90:
-        filters.append("transpose=1")
-        cur_w, cur_h = cur_h, cur_w
-    elif options.rotate == 180:
-        filters.extend(["hflip", "vflip"])
-    elif options.rotate == 270:
-        filters.append("transpose=2")
-        cur_w, cur_h = cur_h, cur_w
+    if options.hflip and options.rotate == 180:
+        filters.append("vflip")
+    else:
+        if options.hflip:
+            filters.append("hflip")
+        if options.rotate == 90:
+            filters.append("transpose=1")
+            cur_w, cur_h = cur_h, cur_w
+        elif options.rotate == 180:
+            filters.extend(["hflip", "vflip"])
+        elif options.rotate == 270:
+            filters.append("transpose=2")
+            cur_w, cur_h = cur_h, cur_w
 
     # 5. Crop
     ct, cb, cl, cr = options.crop_top, options.crop_bottom, options.crop_left, options.crop_right

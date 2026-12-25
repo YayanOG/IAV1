@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -60,6 +61,9 @@ SCENE_LABELS: Tuple[SceneType, ...] = (
 _CUDA_DLL_HANDLES: List[Any] = []
 _CUDA_DLLS_PREPARED: bool = False
 _ORT_SESSION_CACHE: Dict[Tuple[str, str], Tuple[Any, str, str, List[str], bool, bool, str]] = {}
+_ORT_SESSION_CACHE_LOCK = threading.Lock()
+_TORCH_PERCEPTUAL_NET_CLS: Optional[type] = None
+_TORCH_PERCEPTUAL_NET_LOCK = threading.Lock()
 
 
 def _ensure_cuda_dlls_loaded() -> Optional[str]:
@@ -291,116 +295,159 @@ def extract_superblock_feature_grid(
     return feats
 
 
-if _torch_available():
-    import torch  # type: ignore[import-not-found]
-    import torch.nn as nn  # type: ignore[import-not-found]
-    import torch.nn.functional as F  # type: ignore[import-not-found]
+def _get_torch_perceptual_net_cls() -> Optional[type]:
+    """Lazily import PyTorch and build the real ``nn.Module`` class only when instantiated."""
+    global _TORCH_PERCEPTUAL_NET_CLS
+    if _TORCH_PERCEPTUAL_NET_CLS is not None:
+        return _TORCH_PERCEPTUAL_NET_CLS
 
-    class _ResidualBlock(nn.Module):
-        """Ultralight 3x3 residual block with SiLU activation for Tensor Core FP16."""
+    with _TORCH_PERCEPTUAL_NET_LOCK:
+        if _TORCH_PERCEPTUAL_NET_CLS is not None:
+            return _TORCH_PERCEPTUAL_NET_CLS
+        try:
+            import torch  # type: ignore[import-not-found]
+            import torch.nn as nn  # type: ignore[import-not-found]
+            import torch.nn.functional as F  # type: ignore[import-not-found]
+        except Exception:
+            return None
 
-        def __init__(self, channels: int) -> None:
-            super().__init__()
-            self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
-            self.bn1 = nn.BatchNorm2d(channels)
-            self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
-            self.bn2 = nn.BatchNorm2d(channels)
-            self.act = nn.SiLU(inplace=True)
+        class _ResidualBlock(nn.Module):
+            """Ultralight 3x3 residual block with SiLU activation for Tensor Core FP16."""
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            residual = x
-            out = self.act(self.bn1(self.conv1(x)))
-            out = self.bn2(self.conv2(out))
-            return self.act(out + residual)
+            def __init__(self, channels: int) -> None:
+                super().__init__()
+                self.conv1 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+                self.bn1 = nn.BatchNorm2d(channels)
+                self.conv2 = nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False)
+                self.bn2 = nn.BatchNorm2d(channels)
+                self.act = nn.SiLU(inplace=True)
 
-    class IAV1PerceptualNet(nn.Module):
-        """Ultralight residual CNN/U-Net predicting 64x64 Delta-QP maps and scene logits.
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                residual = x
+                out = self.act(self.bn1(self.conv1(x)))
+                out = self.bn2(self.conv2(out))
+                return self.act(out + residual)
 
-        Designed for < 1.5 ms/frame inference in FP16 on NVIDIA Tensor Cores.
-        Total downsampling factor is 64x (4x -> 4x -> 4x) to align directly with
-        AV1 64x64 superblocks.
-        """
+        class _TorchIAV1PerceptualNet(nn.Module):
+            """Ultralight residual CNN/U-Net predicting 64x64 Delta-QP maps and scene logits.
 
-        def __init__(
-            self,
-            in_channels: int = 4,
-            base_channels: int = 24,
-            num_scenes: int = 4,
-            max_delta_qp: float = 8.0,
-        ) -> None:
-            super().__init__()
-            self.max_delta_qp = float(max_delta_qp)
+            Designed for < 1.5 ms/frame inference in FP16 on NVIDIA Tensor Cores.
+            Total downsampling factor is 64x (4x -> 4x -> 4x) to align directly with
+            AV1 64x64 superblocks.
+            """
 
-            # Stage 1: /4 spatial resolution
-            self.stem = nn.Sequential(
-                nn.Conv2d(in_channels, base_channels, kernel_size=4, stride=4, padding=0, bias=False),
-                nn.BatchNorm2d(base_channels),
-                nn.SiLU(inplace=True),
-                _ResidualBlock(base_channels),
+            def __init__(
+                self,
+                in_channels: int = 4,
+                base_channels: int = 24,
+                num_scenes: int = 4,
+                max_delta_qp: float = 8.0,
+            ) -> None:
+                super().__init__()
+                self.max_delta_qp = float(max_delta_qp)
+
+                # Stage 1: /4 spatial resolution
+                self.stem = nn.Sequential(
+                    nn.Conv2d(in_channels, base_channels, kernel_size=4, stride=4, padding=0, bias=False),
+                    nn.BatchNorm2d(base_channels),
+                    nn.SiLU(inplace=True),
+                    _ResidualBlock(base_channels),
+                )
+                # Stage 2: /16 spatial resolution
+                self.down1 = nn.Sequential(
+                    nn.Conv2d(base_channels, base_channels * 2, kernel_size=4, stride=4, padding=0, bias=False),
+                    nn.BatchNorm2d(base_channels * 2),
+                    nn.SiLU(inplace=True),
+                    _ResidualBlock(base_channels * 2),
+                )
+                # Stage 3: /64 superblock resolution
+                self.down2 = nn.Sequential(
+                    nn.Conv2d(base_channels * 2, base_channels * 2, kernel_size=4, stride=4, padding=0, bias=False),
+                    nn.BatchNorm2d(base_channels * 2),
+                    nn.SiLU(inplace=True),
+                    _ResidualBlock(base_channels * 2),
+                )
+
+                # Continuous Delta-QP head in [-max_delta_qp, +max_delta_qp]
+                self.delta_qp_head = nn.Sequential(
+                    nn.Conv2d(base_channels * 2, base_channels, kernel_size=3, padding=1),
+                    nn.SiLU(inplace=True),
+                    nn.Conv2d(base_channels, 1, kernel_size=1),
+                    nn.Tanh(),
+                )
+
+                # Global scene classification head
+                self.scene_head = nn.Sequential(
+                    nn.AdaptiveAvgPool2d((1, 1)),
+                    nn.Flatten(),
+                    nn.Linear(base_channels * 2, base_channels),
+                    nn.SiLU(inplace=True),
+                    nn.Linear(base_channels, num_scenes),
+                )
+
+            def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+                # Pad H, W to multiples of 64 so /64 grid matches ceil(H/64) x ceil(W/64)
+                _, _, h, w = x.shape
+                pad_h = (64 - (h % 64)) % 64
+                pad_w = (64 - (w % 64)) % 64
+                if pad_h or pad_w:
+                    x = F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")
+
+                f1 = self.stem(x)
+                f2 = self.down1(f1)
+                f3 = self.down2(f2)
+                delta_qp = self.delta_qp_head(f3) * self.max_delta_qp
+                scene_logits = self.scene_head(f3)
+                return delta_qp, scene_logits
+
+        _TorchIAV1PerceptualNet.__name__ = "IAV1PerceptualNet"
+        _TorchIAV1PerceptualNet.__qualname__ = "IAV1PerceptualNet"
+        _TORCH_PERCEPTUAL_NET_CLS = _TorchIAV1PerceptualNet
+        return _TORCH_PERCEPTUAL_NET_CLS
+
+
+class _LazyPerceptualNetMeta(type):
+    """Metaclass ensuring ``isinstance(net, IAV1PerceptualNet)`` works with lazy PyTorch models."""
+
+    def __instancecheck__(cls, instance: Any) -> bool:
+        if super().__instancecheck__(instance):
+            return True
+        return _TORCH_PERCEPTUAL_NET_CLS is not None and isinstance(
+            instance, _TORCH_PERCEPTUAL_NET_CLS
+        )
+
+
+class IAV1PerceptualNet(metaclass=_LazyPerceptualNetMeta):
+    """Deferred-import proxy for the PyTorch ``IAV1PerceptualNet`` (or stub when torch is absent)."""
+
+    def __new__(
+        cls,
+        in_channels: int = 4,
+        base_channels: int = 24,
+        num_scenes: int = 4,
+        max_delta_qp: float = 8.0,
+    ) -> Any:
+        torch_cls = _get_torch_perceptual_net_cls()
+        if torch_cls is not None:
+            return torch_cls(
+                in_channels=in_channels,
+                base_channels=base_channels,
+                num_scenes=num_scenes,
+                max_delta_qp=max_delta_qp,
             )
-            # Stage 2: /16 spatial resolution
-            self.down1 = nn.Sequential(
-                nn.Conv2d(base_channels, base_channels * 2, kernel_size=4, stride=4, padding=0, bias=False),
-                nn.BatchNorm2d(base_channels * 2),
-                nn.SiLU(inplace=True),
-                _ResidualBlock(base_channels * 2),
-            )
-            # Stage 3: /64 superblock resolution
-            self.down2 = nn.Sequential(
-                nn.Conv2d(base_channels * 2, base_channels * 2, kernel_size=4, stride=4, padding=0, bias=False),
-                nn.BatchNorm2d(base_channels * 2),
-                nn.SiLU(inplace=True),
-                _ResidualBlock(base_channels * 2),
-            )
+        return super().__new__(cls)
 
-            # Continuous Delta-QP head in [-max_delta_qp, +max_delta_qp]
-            self.delta_qp_head = nn.Sequential(
-                nn.Conv2d(base_channels * 2, base_channels, kernel_size=3, padding=1),
-                nn.SiLU(inplace=True),
-                nn.Conv2d(base_channels, 1, kernel_size=1),
-                nn.Tanh(),
-            )
-
-            # Global scene classification head
-            self.scene_head = nn.Sequential(
-                nn.AdaptiveAvgPool2d((1, 1)),
-                nn.Flatten(),
-                nn.Linear(base_channels * 2, base_channels),
-                nn.SiLU(inplace=True),
-                nn.Linear(base_channels, num_scenes),
-            )
-
-        def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-            # Pad H, W to multiples of 64 so /64 grid matches ceil(H/64) x ceil(W/64)
-            _, _, h, w = x.shape
-            pad_h = (64 - (h % 64)) % 64
-            pad_w = (64 - (w % 64)) % 64
-            if pad_h or pad_w:
-                x = F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")
-
-            f1 = self.stem(x)
-            f2 = self.down1(f1)
-            f3 = self.down2(f2)
-            delta_qp = self.delta_qp_head(f3) * self.max_delta_qp
-            scene_logits = self.scene_head(f3)
-            return delta_qp, scene_logits
-
-else:
-
-    class IAV1PerceptualNet:  # type: ignore[no-redef]
-        """Lightweight metadata/stub descriptor when PyTorch is not installed."""
-
-        def __init__(
-            self,
-            in_channels: int = 4,
-            base_channels: int = 24,
-            num_scenes: int = 4,
-            max_delta_qp: float = 8.0,
-        ) -> None:
-            self.in_channels = in_channels
-            self.base_channels = base_channels
-            self.num_scenes = num_scenes
-            self.max_delta_qp = float(max_delta_qp)
+    def __init__(
+        self,
+        in_channels: int = 4,
+        base_channels: int = 24,
+        num_scenes: int = 4,
+        max_delta_qp: float = 8.0,
+    ) -> None:
+        self.in_channels = in_channels
+        self.base_channels = base_channels
+        self.num_scenes = num_scenes
+        self.max_delta_qp = float(max_delta_qp)
 
 
 class NumpyPerceptualNet:
@@ -537,77 +584,78 @@ class NeuralPerceptualAnalyzer(BasePerceptualAnalyzer):
                 try:
                     dev_key = "cpu" if self.requested_device == "cpu" else "cuda"
                     cache_key = (str(self.resolved_model_path.resolve()), dev_key)
-                    cached_ort = _ORT_SESSION_CACHE.get(cache_key)
-                    if cached_ort is not None:
-                        (
+                    with _ORT_SESSION_CACHE_LOCK:
+                        cached_ort = _ORT_SESSION_CACHE.get(cache_key)
+                        if cached_ort is not None:
+                            (
+                                self._ort_session,
+                                self._ort_input_name,
+                                self.backend_name,
+                                self._ort_output_names,
+                                self._ort_is_cuda,
+                                self._ort_dynamic_batch,
+                                self.accelerator_label,
+                            ) = cached_ort
+                            return
+
+                        if self.requested_device in {"auto", "cuda"}:
+                            _ensure_cuda_dlls_loaded()
+
+                        import onnxruntime as ort  # type: ignore[import-not-found]
+
+                        sess_opts = ort.SessionOptions()
+                        sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+                        if self.requested_device in {"auto", "cuda"}:
+                            cuda_ep_opts = {
+                                "device_id": 0,
+                                "cudnn_conv_algo_search": "HEURISTIC",
+                                "do_copy_in_default_stream": 1,
+                            }
+                            providers: List[Any] = [
+                                ("CUDAExecutionProvider", cuda_ep_opts),
+                                "CPUExecutionProvider",
+                            ]
+                        else:
+                            providers = ["CPUExecutionProvider"]
+
+                        self._ort_session = ort.InferenceSession(
+                            str(self.resolved_model_path),
+                            sess_options=sess_opts,
+                            providers=providers,
+                        )
+                        active_provs = self._ort_session.get_providers()
+                        active_prov = active_provs[0]
+                        self._ort_is_cuda = active_prov == "CUDAExecutionProvider"
+                        inp0 = self._ort_session.get_inputs()[0]
+                        self._ort_input_name = inp0.name
+                        self._ort_output_names = [o.name for o in self._ort_session.get_outputs()]
+                        batch_dim = inp0.shape[0] if inp0.shape else None
+                        self._ort_dynamic_batch = isinstance(batch_dim, str) or batch_dim is None
+                        self.backend_name = f"neural-onnx({active_prov})"
+
+                        if self._ort_is_cuda:
+                            gpu_name = "CUDA GPU"
+                            if _torch_cuda_available():
+                                try:
+                                    import torch  # type: ignore[import-not-found]
+
+                                    gpu_name = str(torch.cuda.get_device_name(0))
+                                except Exception:
+                                    pass
+                            self.accelerator_label = f"CUDA RTX ({gpu_name})"
+                        else:
+                            self.accelerator_label = "CPU (CPUExecutionProvider)"
+
+                        _ORT_SESSION_CACHE[cache_key] = (
                             self._ort_session,
                             self._ort_input_name,
                             self.backend_name,
-                            self._ort_output_names,
+                            list(self._ort_output_names),
                             self._ort_is_cuda,
                             self._ort_dynamic_batch,
                             self.accelerator_label,
-                        ) = cached_ort
-                        return
-
-                    if self.requested_device in {"auto", "cuda"}:
-                        _ensure_cuda_dlls_loaded()
-
-                    import onnxruntime as ort  # type: ignore[import-not-found]
-
-                    sess_opts = ort.SessionOptions()
-                    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-
-                    if self.requested_device in {"auto", "cuda"}:
-                        cuda_ep_opts = {
-                            "device_id": 0,
-                            "cudnn_conv_algo_search": "HEURISTIC",
-                            "do_copy_in_default_stream": 1,
-                        }
-                        providers: List[Any] = [
-                            ("CUDAExecutionProvider", cuda_ep_opts),
-                            "CPUExecutionProvider",
-                        ]
-                    else:
-                        providers = ["CPUExecutionProvider"]
-
-                    self._ort_session = ort.InferenceSession(
-                        str(self.resolved_model_path),
-                        sess_options=sess_opts,
-                        providers=providers,
-                    )
-                    active_provs = self._ort_session.get_providers()
-                    active_prov = active_provs[0]
-                    self._ort_is_cuda = active_prov == "CUDAExecutionProvider"
-                    inp0 = self._ort_session.get_inputs()[0]
-                    self._ort_input_name = inp0.name
-                    self._ort_output_names = [o.name for o in self._ort_session.get_outputs()]
-                    batch_dim = inp0.shape[0] if inp0.shape else None
-                    self._ort_dynamic_batch = isinstance(batch_dim, str) or batch_dim is None
-                    self.backend_name = f"neural-onnx({active_prov})"
-
-                    if self._ort_is_cuda:
-                        gpu_name = "CUDA GPU"
-                        if _torch_cuda_available():
-                            try:
-                                import torch  # type: ignore[import-not-found]
-
-                                gpu_name = str(torch.cuda.get_device_name(0))
-                            except Exception:
-                                pass
-                        self.accelerator_label = f"CUDA RTX ({gpu_name})"
-                    else:
-                        self.accelerator_label = "CPU (CPUExecutionProvider)"
-
-                    _ORT_SESSION_CACHE[cache_key] = (
-                        self._ort_session,
-                        self._ort_input_name,
-                        self.backend_name,
-                        list(self._ort_output_names),
-                        self._ort_is_cuda,
-                        self._ort_dynamic_batch,
-                        self.accelerator_label,
-                    )
+                        )
                     return
                 except Exception:
                     self._ort_session = None

@@ -11,10 +11,13 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_MANIFEST_PATH = PROJECT_ROOT / "models_manifest.json"
@@ -574,6 +577,7 @@ def check_gh_cli_status() -> Tuple[bool, str]:
             text=True,
             timeout=10,
             check=False,
+            creationflags=_NO_WINDOW_FLAGS,
         )
         if res.returncode != 0:
             return False, "GitHub CLI (gh) está instalado pero no autenticado. Ejecuta 'gh auth login'."
@@ -629,7 +633,13 @@ def publish_model_to_github(
         "--notes",
         notes_md,
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        creationflags=_NO_WINDOW_FLAGS,
+    )
     if res.returncode != 0:
         err = (res.stderr or res.stdout or "").strip()
         return {

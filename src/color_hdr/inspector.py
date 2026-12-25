@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_NO_WINDOW_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 
 class HDRFormat(str, Enum):
@@ -402,6 +405,7 @@ def inspect_media(
         encoding="utf-8",
         errors="replace",
         timeout=60,
+        creationflags=_NO_WINDOW_FLAGS,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffprobe failed on {path_str}: {proc.stderr.strip()}")
